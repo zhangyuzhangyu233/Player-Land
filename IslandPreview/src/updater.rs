@@ -645,6 +645,7 @@ fn parse_release_object(
     let mut download_url: Option<String> = None;
     let mut asset_name: Option<String> = None;
     let mut asset_updated_at: Option<String> = None;
+    let mut artwork_only = false;
     let mut best_rank: u8 = 0;
     if let Some(assets) = obj.get("assets").and_then(JVal::as_array) {
         for asset in assets {
@@ -676,6 +677,10 @@ fn parse_release_object(
                 best_rank = rank;
                 download_url = Some(u.to_owned());
                 asset_name = Some(raw_name.to_owned());
+                // GitHub changes updated_at even for an artwork-only replacement.
+                // Only the selected download can opt out of same-version prompts.
+                artwork_only = a.get("label").and_then(JVal::as_str)
+                    .is_some_and(|label| label.ends_with(" · 仅图标更新"));
                 asset_updated_at = a
                     .get("updated_at")
                     .and_then(JVal::as_str)
@@ -699,7 +704,8 @@ fn parse_release_object(
         else {
             return Ok(None);
         };
-        if download_url.is_none()
+        if artwork_only
+            || download_url.is_none()
             || build_unix <= 0
             || remote_unix <= build_unix.saturating_add(PATCH_GRACE_SECS)
             || installed_stamp.is_some() && installed_stamp == revision_stamp.as_deref()
@@ -1675,6 +1681,13 @@ mod tests {
             ]
         }"#;
         let asset_ts = parse_iso8601_utc_secs("2026-12-22T06:30:00Z").unwrap();
+
+        let rebrand = json.replace(
+            r#""name": "PlayerLand-0.1.0-Windows-x64-Portable.zip","#,
+            r#""name": "PlayerLand-0.1.0-Windows-x64-Portable.zip", "label": "便携版 · 仅图标更新","#,
+        );
+        assert!(parse_github_release_at(&rebrand, "0.1.0", asset_ts - 600, None).unwrap().is_none());
+        assert!(parse_github_release_at(&rebrand, "0.0.9", asset_ts - 600, None).unwrap().is_some());
 
         // Older local build of v0.1.0 (compiled 10 minutes before patch upload) -> triggers patch island!
         let rel = parse_github_release_at(json, "0.1.0", asset_ts - 600, None)
