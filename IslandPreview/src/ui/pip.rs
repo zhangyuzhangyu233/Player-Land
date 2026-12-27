@@ -354,13 +354,11 @@ fn active_island(
                 .hover(white().alpha(0.14)),
             )
             .child(
-                button("pip-play", play_label, play_glyph, Player::toggle)
-                    .size(play_size, play_size)
-                    .radius(play_size * 0.5)
-                    .fill(accent)
-                    .press_scale(0.92)
-                    .hover_fill(accent.mix(white(), 0.22))
-                    .press_fill(accent.mix(ink(), 0.16)),
+                transport::play_key(
+                    button("pip-play", play_label, play_glyph, Player::toggle),
+                    play_size,
+                    theme,
+                ),
             )
             .child(
                 button(

@@ -406,6 +406,7 @@ struct Player {
     lyrics_key: Option<(PathBuf, Option<String>, Option<String>)>,
     audio_palette_path: Option<PathBuf>,
     last_music_hue: Option<f32>,
+    switching_media: bool,
     rotation: u16,
     ab_loop: AbLoop,
     generation: u64,
@@ -514,6 +515,7 @@ impl Player {
             lyrics_key: None,
             audio_palette_path: None,
             last_music_hue: None,
+            switching_media: false,
             rotation: 0,
             ab_loop: AbLoop::Off,
             generation: 1,
@@ -1269,7 +1271,12 @@ impl Player {
 
     fn start_media(&mut self, path: PathBuf, track_feedback: Option<bool>, tx: &mut Tx) {
         self.remember_position();
+        let prev_loaded = self.media.loaded() || self.switching_media;
+        let was_audio = self.media.file.is_some() && self.is_audio_media();
+        let next_is_audio = library::is_audio(&path);
         let keep_home = self.bg_home && track_feedback.is_some();
+        let keep_sidebar_open = !keep_home && self.sidebar_open();
+        let keep_sidebar_pinned = !keep_home && self.panel == Some(Panel::Chapters);
         let keep_drawer = if keep_home { self.home_drawer } else { None };
         let keep_search = if keep_home {
             self.home_search.clone()
@@ -1282,24 +1289,37 @@ impl Player {
             ui::SearchScope::All
         };
         let keep_idx = if keep_home { self.home_search_idx } else { 0 };
-        self.music_light = ui::MusicLight::default();
+        let keep_music_light = was_audio && next_is_audio;
+        let saved_music_light = self.music_light;
+        if !keep_music_light {
+            self.music_light = ui::MusicLight::default();
+        }
         self.library.record_recent(&path, 0., 0.);
         let press = tx.press_point().map(|p| (p.window_x, p.window_y));
         let keep_expanded = self.media.file.is_some() && self.island.expanded;
         let prev_adaptive = self.media.file.is_some().then(|| std::mem::take(&mut self.adaptive));
         let label = library::file_label(&path);
         self.reset_view();
+        if keep_music_light {
+            self.music_light = saved_music_light;
+        }
         if let Some(prev) = prev_adaptive {
             self.adaptive = prev;
         }
         self.bg_home = keep_home;
+        self.switching_media = prev_loaded && !keep_home;
+        if keep_sidebar_pinned {
+            self.panel = Some(Panel::Chapters);
+        }
         self.home_drawer = keep_drawer;
         self.home_search = keep_search;
         self.home_search_scope = keep_scope;
         self.home_search_idx = keep_idx;
         self.controls = Controls::shown(tx.clock(), self.settings.delay_ms);
         self.pointer = press;
-        self.island.expanded = if track_feedback.is_some() {
+        self.island.expanded = if keep_sidebar_open {
+            true
+        } else if track_feedback.is_some() {
             keep_expanded
         } else if self.pip {
             false
@@ -1352,6 +1372,46 @@ impl Player {
         }
         self.queue.index = idx;
         self.start_media(path, track_feedback, tx);
+    }
+
+    pub(crate) fn remove_from_queue(&mut self, idx: usize, tx: &mut Tx) -> bool {
+        if idx >= self.queue.items.len() {
+            return false;
+        }
+        let removing_current = idx == self.queue.index;
+        self.queue.items.remove(idx);
+        self.queue.history.retain_mut(|h| {
+            if *h == idx {
+                false
+            } else {
+                if *h > idx {
+                    *h -= 1;
+                }
+                true
+            }
+        });
+        if idx < self.queue.index {
+            self.queue.index = self.queue.index.saturating_sub(1);
+            self.message("已从播放队列移除", tx);
+            tx.animated();
+        } else if removing_current {
+            if self.queue.items.is_empty() {
+                self.queue.index = 0;
+                self.stop_background(tx);
+                self.message("已从播放队列移除", tx);
+            } else {
+                let next_idx = idx.min(self.queue.items.len() - 1);
+                self.queue.index = next_idx;
+                let next_path = self.queue.items[next_idx].clone();
+                self.start_media(next_path, None, tx);
+                self.message("已从播放队列移除", tx);
+            }
+        } else {
+            self.message("已从播放队列移除", tx);
+            tx.animated();
+        }
+        self.hover.clear();
+        true
     }
 
     fn prev_video(&mut self, tx: &mut Tx) {
@@ -1999,6 +2059,7 @@ impl Player {
         self.lyric_view = ui::LyricView::default();
         self.lyrics_key = None;
         self.audio_palette_path = None;
+        self.switching_media = false;
     }
 
     pub(crate) fn observe_window_size(
@@ -3217,6 +3278,9 @@ impl Player {
         let prev_video = self.media.video.clone();
         let changed = self.media.loaded() != next.loaded() || self.media.is_audio_only() != next.is_audio_only();
         self.media = next;
+        if self.media.loaded() {
+            self.switching_media = false;
+        }
         if phase_changed && matches!(self.media.phase, Phase::Paused | Phase::Ended) {
             self.remember_position();
         }

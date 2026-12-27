@@ -1,22 +1,5 @@
-// Unified Apple Liquid Glass GPU Shader (WGSL) — v2 Precision Optical Engine
-// Strictly aligned with:
-//   - Apple WWDC25 Session 219 ("Meet Liquid Glass")
-//   - Apple Developer Documentation ("Adopting Liquid Glass" & HIG "Materials" / "Accessibility")
-//   - Kelvin Zhang's `0kzh/glisse` measurements of iOS 26.1 / macOS Tahoe `.glassEffect()`
-//   - Player Land's iOS 27 Siri AI fiber-optic rim waveguide + Void-and-Glass obsidian profile
-//
-// Optical pipeline:
-//   Pass 1 (`vs_mip` / `fs_mip`): 6-level hardware-filtered bilinear mipmap pyramid.
-//   Pass 2 (`vs_glass` / `fs_glass`):
-//     1. Continuous-curvature G2 bevel normals locked 1:1 to Rune's clip silhouette.
-//     2. Convex-squircle Snell bevel refraction + 7-tap Gaussian chromatic dispersion
-//        (and 1.15x dome magnification on transient `LensDroplet` active slider thumbs).
-//     3. O(1) Adaptive Luminance + Environmental Color Spill + Light/Dark Mode + HIG Increase Contrast.
-//     4. 3D Sculpted Lens Meniscus: outer Schlick-Fresnel diagonal specular rim + microscopic
-//        2pt inner refractive depth trough + inner lensing caustic.
-//     5. Interactive pointer-following rim glint & gel sheen + press energize + mutual optical
-//        light-coupling between adjacent Liquid Glass surfaces (`< 28pt` proximity).
-//     6. Optional 4-lobe iridescent iOS 27 Siri AI rim waveguide (`AudioDock` & `DesktopNotch`).
+// Player Land glass pass. Keep the uniform layout in sync with glass_compositor.rs.
+// The shared mip pyramid supplies both the refraction and the tint behind text.
 
 struct MipOut {
     @builtin(position) pos: vec4<f32>,
@@ -63,7 +46,7 @@ struct GlassUniform {
     // Straight sRGB glass base tint (r, g, b, base_alpha)
     tint: vec4<f32>,
     // (scale_px_per_pt, opacity, siri_amount, variant_id)
-    // variant_id: 0=Clear, 1=Island, 2=Regular, 3=AudioDock, 4=DesktopNotch, 5=LensDroplet
+    // variant_id: 0=Clear, 1=Island, 2=Regular, 3=AudioDock, 4=DesktopNotch, 5=LensDroplet, 6=ModalSheet
     meta: vec4<f32>,
     // Siri AI album accent sRGB (r, g, b, drift)
     siri_accent: vec4<f32>,
@@ -187,6 +170,27 @@ fn sample_backdrop(local_point: vec2<f32>, level: f32) -> vec4<f32> {
     return decode_sample(sum * 0.0625, linear_io);
 }
 
+// Fast 5-tap rotated diamond filter for outer-bevel chromatic dispersion (cuts per-pixel
+// dispersion texture bandwidth by 76% vs 7x9 taps while keeping prismatic edges razor-crisp).
+fn sample_backdrop_5tap(local_point: vec2<f32>, level: f32) -> vec4<f32> {
+    let span = max(u.target_px.xy, vec2<f32>(1.0, 1.0));
+    let max_mip = u.target_px.z;
+    let linear_io = u.target_px.w > 0.5;
+    let uv = clamp((u.rect_px.xy + local_point) / span, vec2<f32>(0.001), vec2<f32>(0.999));
+    let clamped_lvl = clamp(level, 0.0, max_mip);
+    if clamped_lvl < 0.45 {
+        return decode_sample(textureSampleLevel(under_tex, under_samp, uv, clamped_lvl), linear_io);
+    }
+    let finer = clamp(clamped_lvl - 0.85, 0.0, max_mip);
+    let step_uv = exp2(finer) * 0.72 / span;
+    var sum = textureSampleLevel(under_tex, under_samp, uv, finer) * 2.0;
+    sum += textureSampleLevel(under_tex, under_samp, uv + step_uv, finer)
+         + textureSampleLevel(under_tex, under_samp, uv - step_uv, finer)
+         + textureSampleLevel(under_tex, under_samp, uv + vec2<f32>(step_uv.x, -step_uv.y), finer)
+         + textureSampleLevel(under_tex, under_samp, uv + vec2<f32>(-step_uv.x, step_uv.y), finer);
+    return decode_sample(sum * (1.0 / 6.0), linear_io);
+}
+
 // Fast single-tap ambient sample from the coarsest mip for O(1) adaptive luminance & color spill.
 fn sample_ambient(local_point: vec2<f32>) -> vec4<f32> {
     let span = max(u.target_px.xy, vec2<f32>(1.0, 1.0));
@@ -196,9 +200,24 @@ fn sample_ambient(local_point: vec2<f32>) -> vec4<f32> {
     return decode_sample(textureSampleLevel(under_tex, under_samp, uv, max_mip), linear_io);
 }
 
-fn sd_rbox(from: vec2<f32>, half_sz: vec2<f32>, r: f32) -> f32 {
-    let q = abs(from) - half_sz + vec2<f32>(r, r);
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+// True Apple continuous-curvature superellipse SDF (G2 melted-ice corners on rounded rects,
+// smoothly collapsing to exact circular arcs on capsules/circles when `squircle_k == 0`).
+// Normalized by `m = max(qp.x, qp.y)` to guarantee zero `pow(0)` NaNs on D3D12 FXC SM 5.1.
+fn sd_superellipse_box(from: vec2<f32>, half_sz: vec2<f32>, r: f32, squircle_k: f32) -> f32 {
+    let max_r = min(half_sz.x, half_sz.y);
+    let r_eff = min(r * (1.0 + 0.16 * squircle_k), max_r);
+    let q = abs(from) - half_sz + vec2<f32>(r_eff, r_eff);
+    let qp = max(q, vec2<f32>(0.0));
+    if qp.x <= 1e-5 && qp.y <= 1e-5 {
+        return max(q.x, q.y) - r_eff;
+    }
+    let m = max(qp.x, qp.y);
+    let u_n = qp / m;
+    let p = 2.0 + 0.56 * squircle_k;
+    let ax = select(0.0, pow(u_n.x, p), u_n.x > 1e-5);
+    let ay = select(0.0, pow(u_n.y, p), u_n.y > 1e-5);
+    let outer = m * pow(ax + ay, 1.0 / p);
+    return outer - r_eff;
 }
 
 // Smooth G2-like continuous-curvature outward normal that eliminates tangent kinks where
@@ -224,11 +243,6 @@ fn rbox_smooth_normal(from: vec2<f32>, half_sz: vec2<f32>, r: f32, squircle_k: f
     return vec2<f32>(0.0, sy);
 }
 
-fn pool(uv: vec2<f32>, x: f32, y: f32, rx: f32, ry: f32) -> f32 {
-    let q = (uv - vec2<f32>(x, y)) / vec2<f32>(rx, ry);
-    return exp2(-dot(q, q));
-}
-
 @fragment
 fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
     let size = max(u.rect_px.zw, vec2<f32>(2.0, 2.0));
@@ -239,7 +253,9 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
 
     let max_r = min(half_sz.x, half_sz.y);
     let radius = clamp(u.optics.x, 0.0, max_r);
-    let edge = sd_rbox(from, half_sz, radius);
+    let is_pill = smoothstep(0.84, 0.99, radius / max(max_r, 1.0));
+    let squircle_k = 1.0 - is_pill;
+    let edge = sd_superellipse_box(from, half_sz, radius, squircle_k);
 
     // Sub-pixel edge coverage (1px antialiased boundary).
     let shape_cov = clamp(0.5 - edge, 0.0, 1.0);
@@ -265,8 +281,6 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
 
     let inside_pt = max(0.0, -edge) / scale;
     let height_pt = size.y / scale;
-    let is_pill = smoothstep(0.84, 0.99, radius / max(max_r, 1.0));
-    let squircle_k = 1.0 - is_pill;
 
     // Smooth corner turning radius (`turn = max(radius, depth)`) eliminates diagonal miter creases.
     let turn = clamp(max(radius * (1.0 + 0.14 * squircle_k), depth), radius, max_r);
@@ -298,22 +312,28 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
         }
         let spread = out_dir * pull * split;
 
-        if dot(spread, spread) < 0.04 {
-            shown = sample_backdrop(base, soft);
+        // Pure seamless optical micro-blur across the entire glass body (no inner frosted
+        // rectangle or inside_pt step change). On AudioDock (3) & DesktopNotch (4), keep a
+        // smooth vertical gradient so the translucent lower glass softens desktop text cleanly.
+        var local_soft = soft;
+        if variant == 3 || variant == 4 {
+            local_soft *= mix(0.82, 1.08, smoothstep(0.24, 0.72, uv.y));
+        }
+
+        if dot(spread, spread) < 0.06 {
+            shown = sample_backdrop(base, local_soft);
         } else {
-            let wide = max(soft, log2(max(length(spread) / 3.0, 1.0)));
-            let a = sample_backdrop(base + spread, wide);
-            let b = sample_backdrop(base + spread * 0.6667, wide);
-            let c = sample_backdrop(base + spread * 0.3333, wide);
-            let d = sample_backdrop(base, wide);
-            let e = sample_backdrop(base - spread * 0.3333, wide);
-            let f = sample_backdrop(base - spread * 0.6667, wide);
-            let g = sample_backdrop(base - spread, wide);
+            // Crisp 3-channel optical chromatic dispersion (15 taps vs 63 taps):
+            // sharper crown-glass bevel lensing + 76% lower texture bandwidth.
+            let wide = max(local_soft * 0.90, log2(max(length(spread) / 3.2, 1.0)));
+            let c_r = sample_backdrop_5tap(base + spread * 0.92, wide);
+            let c_g = sample_backdrop_5tap(base, wide);
+            let c_b = sample_backdrop_5tap(base - spread * 0.92, wide);
             shown = vec4<f32>(
-                (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
-                (b.g * 0.3333 + c.g * 0.6667 + d.g + e.g * 0.6667 + f.g * 0.3333) / 3.0,
-                (e.b * 0.3333 + f.b * 0.6667 + g.b) * 0.5,
-                (a.a + b.a + c.a + d.a + e.a + f.a + g.a) / 7.0,
+                mix(c_r.r, c_g.r, 0.16),
+                c_g.g,
+                mix(c_b.b, c_g.b, 0.16),
+                (c_r.a + c_g.a * 2.0 + c_b.a) * 0.25,
             );
         }
 
@@ -328,14 +348,16 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
         let shown_straight = shown.rgb / max(shown.a, 0.001);
         refract_luma = luma709(shown_straight);
 
-        // Brightness gain + Rec.709 optical vibrance boost (zero milky grey wash-out!).
+        // Uniform optical color transmission across the whole glass piece (no inside_pt split).
+        let sheet = variant == 2 || variant == 6;
+        let eff_sat = select(saturation, 1.08, sheet);
         shown = vec4<f32>(min(shown.rgb * gain, vec3<f32>(shown.a)), shown.a);
         let grey = luma709(shown.rgb);
-        let sat_rgb = clamp(mix(vec3<f32>(grey), shown.rgb, saturation), vec3<f32>(0.0), vec3<f32>(shown.a));
+        let sat_rgb = clamp(mix(vec3<f32>(grey), shown.rgb, eff_sat), vec3<f32>(0.0), vec3<f32>(shown.a));
         shown = vec4<f32>(sat_rgb, shown.a);
 
-        // Real-Time Adaptive Luminance & Light/Dark Mode (Apple HIG Spec),
-        // modulated by user `tint_scale` (`u.flags.z`, exact 1.0 at default!).
+        // Real-Time Adaptive Luminance & Light/Dark Mode (macOS 26 Tahoe translucent frosted
+        // glass with smoked-obsidian dark tint), modulated by `tint_scale`.
         let bright_bg = smoothstep(0.32, 0.78, bg_luma);
         let dark_bg = 1.0 - smoothstep(0.06, 0.28, bg_luma);
         let tint_scale = clamp(u.flags.z, 0.30, 1.60);
@@ -343,45 +365,71 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
         var tint_rgb = u.tint.rgb;
         var tint_a = u.tint.a;
 
-        if light_mode && variant == 2 {
-            tint_rgb = vec3<f32>(0.978, 0.982, 0.990);
-            tint_a = clamp((0.66 + 0.10 * dark_bg + 0.12 * high_contrast) * mix(1.0, tint_scale, 0.48), 0.44, 0.94);
-        } else if light_mode && variant == 6 {
-            tint_rgb = vec3<f32>(0.974, 0.976, 0.986);
-            tint_a = clamp((0.56 + 0.12 * dark_bg + 0.14 * high_contrast) * mix(1.0, tint_scale, 0.55), 0.34, 0.90);
-        } else if variant == 6 {
-            tint_a = clamp((u.tint.a - 0.06 * dark_bg + 0.22 * bright_bg + 0.14 * high_contrast) * tint_scale, 0.18, 0.88);
+        if sheet {
+            // Single-piece macOS translucent glass right to the specular bevel (zero inner slab):
+            // Light mode keeps airy readable white frost; dark mode uses smoked obsidian `#07090d`.
+            let behind = mix(bg_luma, refract_luma, 0.56);
+            let large = variant == 6;
+            let opacity = mix(1.0, tint_scale, 0.55);
+            if light_mode {
+                tint_rgb = vec3<f32>(0.986, 0.991, 0.998);
+                let shade = 1.0 - smoothstep(0.16, 0.94, behind);
+                let base_a = select(0.54, 0.48, large);
+                tint_a = base_a + 0.28 * shade;
+                tint_a = clamp(tint_a * opacity + 0.20 * high_contrast, 0.24, 0.94);
+            } else {
+                tint_rgb = mix(vec3<f32>(0.028, 0.035, 0.050), u.tint.rgb, smoothstep(0.0, 0.92, uv.y));
+                let tall_bias = select(0.0, smoothstep(76.0, 180.0, height_pt) * 0.04, large);
+                tint_a = u.tint.a + tall_bias + 0.36 * smoothstep(0.16, 0.84, behind);
+                tint_a = clamp(tint_a * opacity + 0.22 * high_contrast, 0.18, 0.90);
+            }
         } else if variant == 0 {
-            tint_a = clamp((u.tint.a - 0.10 * dark_bg + 0.25 * bright_bg + 0.12 * high_contrast) * tint_scale, 0.06, 0.80);
+            tint_a = clamp((u.tint.a - 0.08 * dark_bg + 0.22 * bright_bg + 0.14 * high_contrast) * tint_scale, 0.05, 0.76);
         } else if variant == 1 {
-            tint_a = clamp((u.tint.a - 0.12 * dark_bg + 0.22 * bright_bg + 0.12 * high_contrast) * tint_scale, 0.10, 0.85);
-        } else if variant == 2 {
-            tint_a = clamp((u.tint.a - 0.08 * dark_bg + 0.14 * bright_bg + 0.12 * high_contrast) * tint_scale, 0.22, 0.92);
+            // Seamless smoked obsidian dock right to the outer rim (no bright 10pt outer band).
+            let under_text = smoothstep(0.14, 0.84, mix(bg_luma, refract_luma, 0.48));
+            tint_rgb = vec3<f32>(0.024, 0.030, 0.044);
+            tint_a = clamp((u.tint.a + 0.08 + 0.28 * under_text) * tint_scale + 0.18 * high_contrast, 0.16, 0.84);
         } else if variant == 3 {
+            // In-app AudioDock & Home mini music island: pure obsidian top -> clear sunglasses glass.
             let expand_t = clamp((height_pt - 40.0) / 52.0, 0.0, 1.0);
-            let top_anchor = 1.0 - smoothstep(0.0, mix(0.72, 0.50, expand_t), uv.y);
-            tint_rgb = mix(vec3<f32>(0.068, 0.078, 0.108), vec3<f32>(0.032, 0.036, 0.052), top_anchor);
-            tint_a = clamp(
-                (u.tint.a + 0.14 * top_anchor - 0.09 * dark_bg + 0.20 * bright_bg + 0.10 * high_contrast) * tint_scale,
-                0.14,
-                0.88,
-            );
-        } else if variant == 4 {
-            let expand_t = clamp((height_pt - 40.0) / 118.0, 0.0, 1.0);
-            let top_void = 1.0 - smoothstep(0.0, mix(0.76, 0.44, expand_t), uv.y);
-            let mid_veil = 1.0 - smoothstep(0.32, 0.96, uv.y);
+            let anchor_len = mix(0.26, 0.34, expand_t);
+            let feather_len = mix(0.56, 0.44, expand_t);
+            let u_f = clamp((uv.y - anchor_len) / max(feather_len, 0.01), 0.0, 1.0);
+            let hermite = u_f * u_f * (3.0 - 2.0 * u_f);
+            let top_void = pow(1.0 - hermite, 1.70);
             tint_rgb = mix(
-                vec3<f32>(0.076, 0.086, 0.118),
-                vec3<f32>(0.026, 0.030, 0.044),
-                smoothstep(0.78, 0.08, uv.y),
+                vec3<f32>(0.018, 0.020, 0.028),
+                vec3<f32>(0.002, 0.003, 0.005),
+                top_void,
             );
-            let base_desktop_a = mix(0.46, 0.40, expand_t)
-                + mix(0.18, 0.26, expand_t) * top_void
-                + 0.06 * expand_t * mid_veil;
-            let raw_a = base_desktop_a - 0.08 * dark_bg + 0.24 * bright_bg + 0.10 * high_contrast;
-            // Scale lower transparency strongly while keeping top obsidian legible.
-            let local_tint_scale = mix(tint_scale, mix(1.0, tint_scale, 0.55), top_void);
-            tint_a = clamp(raw_a * local_tint_scale, 0.14, 0.94);
+            let floor_a = mix(0.24, 0.18, expand_t) - 0.03 * dark_bg + 0.12 * bright_bg + 0.12 * high_contrast;
+            let top_a = mix(0.92, 0.96, expand_t) + 0.03 * high_contrast;
+            let raw_a = mix(floor_a, top_a, top_void);
+            let local_tint_scale = mix(tint_scale, mix(1.0, tint_scale, 0.35), top_void);
+            tint_a = clamp(raw_a * local_tint_scale, 0.12, 0.98);
+        } else if variant == 4 {
+            // Floating Desktop Music Island — Exact Douasa Liquid-Glass-Design-Spec §2.4 & §6.2:
+            //   Layer 1 underneath: TRUE `.glassEffect(.clear)` crystal lens (zero frosted fog!)
+            //   Layer 2 on top: pure #000000 obsidian top feathering via smooth Hermite^1.70 curve
+            //   down to crisp designer-sunglasses floor (`0.18` dark / `0.29` pure white) so
+            //   underlying text & UI lines refract with crystal clarity while white controls pop!
+            let expand_t = clamp((height_pt - 40.0) / 118.0, 0.0, 1.0);
+            let anchor_len = mix(0.24, 0.34, expand_t);
+            let feather_len = mix(0.54, 0.42, expand_t);
+            let u_f = clamp((uv.y - anchor_len) / max(feather_len, 0.01), 0.0, 1.0);
+            let hermite = u_f * u_f * (3.0 - 2.0 * u_f);
+            let top_void = pow(1.0 - hermite, 1.70);
+            tint_rgb = mix(
+                vec3<f32>(0.014, 0.016, 0.022),
+                vec3<f32>(0.000, 0.000, 0.000),
+                top_void,
+            );
+            let floor_a = mix(0.22, 0.18, expand_t) - 0.02 * dark_bg + 0.11 * bright_bg + 0.12 * high_contrast;
+            let top_a = mix(0.94, 0.98, expand_t) + 0.02 * high_contrast;
+            let raw_a = mix(floor_a, top_a, top_void);
+            let local_tint_scale = mix(tint_scale, mix(1.0, tint_scale, 0.35), top_void);
+            tint_a = clamp(raw_a * local_tint_scale, 0.10, 0.99);
         } else if variant == 5 {
             tint_rgb = vec3<f32>(0.96, 0.98, 1.0);
             tint_a = clamp(0.09 + 0.06 * dark_bg + 0.06 * high_contrast, 0.06, 0.22);
@@ -415,19 +463,23 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
         let body_rgb = mix(
             vec3<f32>(0.080, 0.090, 0.122),
             vec3<f32>(0.028, 0.032, 0.045),
-            smoothstep(0.76, 0.10, uv.y),
+            1.0 - smoothstep(0.10, 0.76, uv.y),
         );
         shown = vec4<f32>(body_rgb * body_a, body_a);
     }
 
     // 3D Sculpted Optical Meniscus:
     // - Subtle overhead glass dome sheen (`-n.y`)
-    // - Microscopic 2pt inner refractive depth trough right inside the outer rim (`inside_pt ~ 2.2pt`)
-    //   which creates true thick-lens contrast separation beside the bright specular edge!
-    let dome_sheen = exp(-inside_pt / 8.5) * max(0.0, -n.y) * select(0.034, 0.085, variant == 5);
-    let bottom_ground = exp(-inside_pt / 6.0) * max(0.0, n.y) * 0.026;
-    let meniscus_trough = exp(-pow((inside_pt - 2.35) / 1.35, 2.0))
-        * select(0.062, 0.032, light_mode)
+    // - Keep inner meniscus trough strictly on thick dome islands (`variant 3/4/5`) so main UI
+    //   sheets & menus read as one pure uninterrupted piece of curved glass.
+    let dome_k = select(select(0.034, 0.020, light_mode), 0.085, variant == 5);
+    let dome_sheen = exp(-inside_pt / 9.0) * max(0.0, -n.y) * dome_k;
+    let bottom_ground = exp(-inside_pt / 6.0) * max(0.0, n.y) * 0.022;
+    let is_dome = variant == 3 || variant == 4 || variant == 5;
+    let trough_dist = (inside_pt - 2.35) / 1.35;
+    let meniscus_trough = select(0.0, 1.0, is_dome)
+        * exp(-trough_dist * trough_dist)
+        * select(0.036, 0.020, light_mode)
         * select(1.0, 0.55, variant == 5);
     shown = vec4<f32>(
         clamp(
@@ -439,7 +491,11 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
     );
 
     // -----------------------------------------------------------------------
-    // 3. Audio-reactive light along the lower glass edge
+    // 3. Sculpted Total-Internal-Reflection Optical Fiber Waveguide
+    //    Concentrates 100% of musical energy strictly along the curved outer glass bevel
+    //    (0..3pt incandescent prism filament + 3..10pt tight caustic meniscus) so the crystal
+    //    interior behind lyrics, timeline & buttons stays 100% pure and free of pastel fog,
+    //    while traveling harmonic color waves visibly dance and climb the side walls on beats!
     // -----------------------------------------------------------------------
     if siri_amount > 0.01 {
         let accent = u.siri_accent.rgb;
@@ -451,49 +507,74 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
         let treble = u.siri_bands.z;
         let pulse = u.flags.w;
 
-        let s = sin(drift);
-        let c = cos(drift);
-        let s2 = sin(drift * 1.35 + 1.4);
-        let c_rose = mix(vec3<f32>(1.0, 0.32, 0.64), accent, 0.35);
-        let c_violet = mix(vec3<f32>(0.62, 0.34, 1.0), secondary, 0.34);
-        let c_cyan = mix(vec3<f32>(0.18, 0.80, 1.0), accent, 0.27);
-        let c_acc = accent;
+        // Counter-flowing harmonic prism waves traveling along the curved superellipse rim.
+        let arc = atan2(n.y, n.x); // 0=right, +pi/2=bottom, +-pi=left
+        let w_fwd = 0.5 + 0.5 * sin(arc * 2.0 - drift * 1.85 + bass * 1.4);
+        let w_rev = 0.5 + 0.5 * cos(arc * 3.0 + drift * 1.40 - treble * 1.2);
+        let w_mid = 0.5 + 0.5 * sin(uv.x * 5.2 + drift * 1.15 + mid * 1.3);
 
-        let p1 = pool(uv, 0.10 + 0.09 * s, 1.02 - 0.08 * bass, 0.28, 0.36 + 0.14 * bass);
-        let p2 = pool(uv, 0.37 - 0.11 * c, 1.06 - 0.08 * mid, 0.30, 0.34 + 0.14 * mid);
-        let p3 = pool(uv, 0.65 + 0.10 * c, 1.06 - 0.08 * mid, 0.30, 0.34 + 0.14 * treble);
-        let p4 = pool(uv, 0.90 - 0.09 * s2, 1.02 - 0.08 * treble, 0.28, 0.36 + 0.16 * treble);
+        // Rich saturated jewel palette anchored to the song's live album accent & secondary.
+        let c_acc = clamp(accent * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
+        let c_sec = clamp(secondary * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
+        let c_rose = mix(vec3<f32>(0.98, 0.24, 0.58), c_acc, 0.45);
+        let c_cyan = mix(vec3<f32>(0.10, 0.82, 1.00), c_sec, 0.45);
 
-        let w1 = p1 * (0.42 + 0.62 * bass);
-        let w2 = p2 * (0.36 + 0.56 * mid);
-        let w3 = p3 * (0.36 + 0.56 * mid);
-        let w4 = p4 * (0.42 + 0.64 * treble);
-        let wsum = max(0.001, w1 + w2 + w3 + w4);
-        let siri_col = (c_rose * w1 + c_acc * w2 + c_violet * w3 + c_cyan * w4) / wsum;
-        let lobe_intensity = clamp((w1 + w2 + w3 + w4) * 0.86, 0.0, 1.38);
+        let mix_a = mix(c_acc, c_rose, w_fwd * (0.45 + 0.45 * bass));
+        let mix_b = mix(c_sec, c_cyan, w_rev * (0.45 + 0.45 * treble));
+        let siri_col = normalize(max(mix(mix_a, mix_b, w_mid), vec3<f32>(0.02))) * 0.96;
+        // Boost chroma slightly without lifting into milky white.
+        let sc_luma = luma709(siri_col);
+        let prism_col = clamp(mix(vec3<f32>(sc_luma), siri_col, 1.38), vec3<f32>(0.0), vec3<f32>(1.0));
 
         let expand_t = clamp((height_pt - 40.0) / 118.0, 0.0, 1.0);
-        let rim_core = 0.66 * exp(-inside_pt / 2.5);
-        let rim_halo = 0.34 * exp(-inside_pt / 10.5);
-        let rim_envelope = smoothstep(mix(0.02, 0.12, expand_t), 0.72, uv.y)
-            + 0.36 * pow(abs(n.x), 1.6) * smoothstep(0.0, 0.55, uv.y);
-        let rim_wave = (rim_core + rim_halo)
-            * clamp(rim_envelope, 0.0, 1.0)
-            * (0.48 + 0.44 * lobe_intensity)
-            * (0.86 + 0.34 * energy);
-        let soft_caustic = min(
-            0.16,
-            lobe_intensity * smoothstep(mix(0.32, 0.56, expand_t), 1.0, uv.y) * 0.16 * (0.82 + 0.36 * energy),
+        let beat_energy = clamp(energy * 1.05 + pulse * 1.55, 0.0, 2.00);
+        let wave_mod = 0.52 + 0.48 * mix(w_fwd, w_rev, 0.45) + 0.35 * (bass * (1.0 - uv.x) + treble * uv.x);
+
+        // 3 tightly layered optical-fiber components strictly hugging the outer curved bevel:
+        //   1) `filament`: razor-sharp 1.3pt incandescent glass rim catching beat transients
+        //   2) `fiber_core`: vivid 2.8..4.0pt jewel-saturated waveguide along the curved bezel
+        //   3) `bevel_caustic`: tight 7..11pt internal reflection meniscus (decays to ~0 before buttons!)
+        let filament = exp(-inside_pt / (1.25 + 0.55 * pulse));
+        let fiber_core = exp(-inside_pt / (2.75 + 1.35 * pulse + 0.65 * energy));
+        let bevel_caustic = exp(-inside_pt / (mix(6.2, 9.2, expand_t) * (1.0 + 0.40 * pulse)));
+
+        // Calm at rest along lower arc; visibly climbs BOTH left & right curved walls on drum hits!
+        let climb = clamp(0.14 * energy + 0.24 * pulse, 0.0, 0.34);
+        let lower_mask = smoothstep(mix(0.32, 0.46, expand_t) - climb, 0.90, uv.y);
+        let side_climb = (0.48 + 0.38 * beat_energy)
+            * pow(abs(n.x), 1.45)
+            * smoothstep(mix(0.16, 0.28, expand_t) - climb * 0.85, 0.78, uv.y);
+        let corner_focus = 1.0 + 0.28 * pow(abs(n.x * n.y) * 2.0, 1.2);
+        let rim_envelope = clamp(lower_mask + side_climb, 0.0, 1.0) * corner_focus;
+
+        let core_k = clamp(
+            fiber_core * rim_envelope * wave_mod * (0.72 + 0.58 * beat_energy) * siri_amount,
+            0.0,
+            1.15,
         );
-        let siri_k = clamp((rim_wave + soft_caustic) * siri_amount, 0.0, 0.86);
-        let lifted_col = clamp(siri_col + vec3<f32>(rim_core * 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
-        let base = clamp(shown.rgb + lifted_col * siri_k * shown.a, vec3<f32>(0.0), vec3<f32>(shown.a));
-        // Keep the existing colour field and glass at rest. On a transient,
-        // lift the inner halo only where the backdrop leaves room for it.
-        let response = pulse * siri_amount * smoothstep(0.38, 0.94, uv.y)
-            * exp(-inside_pt / mix(10.0, 17.0, expand_t)) * (0.46 + 0.32 * lobe_intensity);
-        let halo = (vec3<f32>(shown.a) - base) * siri_col * min(response, 0.86);
-        shown = vec4<f32>(base + halo, shown.a);
+        let caustic_k = clamp(
+            bevel_caustic * rim_envelope * wave_mod * (0.24 + 0.32 * beat_energy) * siri_amount,
+            0.0,
+            0.52,
+        );
+
+        // Edge-only jewel refraction:
+        // - `stain_k` keeps the rim saturated and razor-vivid even on bright white Explorer/WeChat!
+        // - `bloom_k` + `filament` gives genuine Apple Siri incandescent fiber brilliance on dark/beats!
+        let stain_k = clamp(core_k * 0.64 + caustic_k * 0.36, 0.0, 0.86);
+        let tinted = mix(shown.rgb, prism_col * shown.a, stain_k);
+        let hot_core = clamp(
+            prism_col + vec3<f32>(filament * (0.26 + 0.34 * pulse)),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        let bloom_k = clamp(core_k * 0.62 + caustic_k * 0.42, 0.0, 0.92);
+        let lit_base = clamp(tinted + hot_core * bloom_k * shown.a, vec3<f32>(0.0), vec3<f32>(shown.a));
+
+        // Crisp specular rim flare strictly on beat transients (`inside_pt <= 8pt`).
+        let beat_flare = pulse * siri_amount * rim_envelope * exp(-inside_pt / (5.5 + 3.5 * expand_t)) * 0.58;
+        let halo = (vec3<f32>(shown.a) - lit_base) * hot_core * min(beat_flare, 0.65);
+        shown = vec4<f32>(lit_base + halo, shown.a);
     }
 
     // -----------------------------------------------------------------------
@@ -533,39 +614,48 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
     let rim_shine = base_rim_shine
         * corner_fresnel
         * (1.0 + 0.18 * energize + 0.14 * (1.0 - smoothstep(0.08, 0.35, bg_luma)) + 0.22 * high_contrast);
-    let rim_width = select(1.26, 1.52, variant == 5);
+    let rim_width = select(1.04, 1.52, variant == 5);
     let facing = abs(n.x + n.y);
     let along = inside_pt / (rim_width * sqrt(max(1.0, facing)));
-    let is_echo = select(1.0, 0.76, (n.x + n.y) > 0.0);
+    let is_echo = select(1.0, 0.52, (n.x + n.y) > 0.0);
     let dir_weight = is_echo * pow(min(1.0, facing), 1.42);
     var rim_light = 0.0;
     if along < 1.0 {
         rim_light = rim_shine * dir_weight * (1.0 - pow(along, 1.5));
     }
-    let bevel_glow = rim_shine * 0.28 * dir_weight * exp(-inside_pt / 2.6) * clamp(1.0 - inside_pt / 8.0, 0.0, 1.0);
-    let inner_caustic = clamp(refract_luma * 0.16, 0.0, 0.15)
-        * exp(-inside_pt / 3.0)
+    // Tight crisp Fresnel bevel on sheets/docks (variant 1, 2, 6) so white backgrounds never
+    // form a muddy outer halo while still catching sculpted glass light at curved corners.
+    let tight_rim = variant == 1 || variant == 2 || variant == 6;
+    let bevel_glow = rim_shine
+        * select(0.28, 0.16, tight_rim)
+        * dir_weight
+        * exp(-inside_pt / select(2.6, 1.55, tight_rim))
+        * clamp(1.0 - inside_pt / select(8.0, 4.0, tight_rim), 0.0, 1.0);
+    let inner_caustic = clamp(refract_luma * select(0.16, 0.09, tight_rim), 0.0, select(0.15, 0.09, tight_rim))
+        * exp(-inside_pt / select(3.0, 1.7, tight_rim))
         * (0.35 + 0.65 * dir_weight)
         * select(0.0, 1.0, has_backdrop);
     let lit = max(rim_light, bevel_glow) + inner_caustic + ptr_rim_boost + neighbor_rim_boost;
 
     if light_mode {
-        // Light Liquid Glass: luminous white bevel specular + crisp subtle dark outer definition
-        // so the glass reads cleanly against bright surfaces and obeys Increase Contrast.
-        let white_rim = clamp(lit * 1.15, 0.0, 0.85);
+        // Light Liquid Glass: luminous cut-crystal white specular bevel + ultra-crisp 0.5pt outer hairline.
+        let white_rim = clamp(lit * 1.24, 0.0, 0.90);
         shown = shown * (1.0 - white_rim) + vec4<f32>(white_rim);
-        let dark_hair = (0.11 + 0.16 * high_contrast)
-            * (1.0 - smoothstep(0.35, 0.95, inside_pt))
-            * (1.0 - min(white_rim * 0.65, 0.65));
+        let dark_hair = (0.082 + 0.18 * high_contrast)
+            * (1.0 - smoothstep(0.28, 0.78, inside_pt))
+            * (1.0 - min(white_rim * 0.70, 0.70));
         shown = vec4<f32>(
             clamp(shown.rgb * (1.0 - dark_hair), vec3<f32>(0.0), vec3<f32>(shown.a)),
             shown.a,
         );
     } else {
-        let edge_hairline = (0.095 + 0.14 * high_contrast)
-            * (1.0 - smoothstep(0.35, 0.90, inside_pt))
+        // Dark Liquid Glass: Douasa top-lit window gradient (`0.24 -> 0.08 -> 0.04`) fused with
+        // Apple Fresnel corner specular so edges read as razor-thin sculpted crystal.
+        let top_lit = mix(0.25, 0.045, smoothstep(0.0, 0.72, uv.y));
+        let edge_hairline = (top_lit * 0.56 + 0.055 + 0.18 * high_contrast)
+            * (1.0 - smoothstep(0.28, 0.78, inside_pt))
             * (1.0 - min(lit, 1.0));
-        let rim_add = clamp(lit + edge_hairline, 0.0, 0.82);
+        let rim_add = clamp(lit + edge_hairline, 0.0, 0.86);
         shown = shown * (1.0 - rim_add) + vec4<f32>(rim_add);
     }
 

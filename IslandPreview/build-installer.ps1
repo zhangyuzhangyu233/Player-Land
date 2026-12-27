@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$Version = '0.1.5-rc1')
+﻿param([switch]$SkipBuild, [string]$Version = '0.1.5')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot

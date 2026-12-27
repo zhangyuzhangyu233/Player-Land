@@ -61,7 +61,7 @@ version = "0.1.0"
 
 [[package]]
 name = "ktp-island"
-version = "0.1.5-rc.1"
+version = "0.1.5"
 dependencies = [
  "ktp-core",
  "player-land-voice",

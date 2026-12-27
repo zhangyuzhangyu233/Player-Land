@@ -530,6 +530,36 @@ fn tool_group(
     (container.size(x, 40.).child(strip.w(x)), x)
 }
 
+/// The same raised play key is used in the main dock, PiP and both music islands.
+/// Its accent is already contrast-mapped by Theme for dark transport surfaces.
+pub(super) fn play_key(control: El, diameter: f32, theme: Theme) -> El {
+    let accent = theme.accent;
+    let mut key = control
+        .size(diameter, diameter)
+        .radius(diameter * 0.5)
+        .fill(accent)
+        .hover_fill(accent.mix(white(), 0.18))
+        .press_fill(accent.mix(ink(), 0.12))
+        .focus_ring(1.5, 2., accent)
+        .press_scale(if theme.motion { 0.94 } else { 1. });
+    if theme.glass {
+        key = key
+            .box_shadow(rune::Shadow {
+                x: 0.,
+                y: 1.,
+                blur: 1.,
+                spread: 0.,
+                color: Color::WHITE.alpha(0.52),
+                inset: true,
+            })
+            .shadow(3., diameter * 0.28, accent.alpha(0.18));
+    }
+    if theme.motion {
+        key = key.press_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::Spring(Spring::new(0.30, 0.15)));
+    }
+    key
+}
+
 fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
     let accent = theme.accent;
     let audio = s.is_audio_media();
@@ -987,14 +1017,7 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
             theme,
         )
     };
-    let play = button("play", play_label, play_glyph, Player::toggle)
-        .size(main, main)
-        .radius(main / 2.)
-        .fill(accent)
-        .shadow(3., 12., accent.alpha(0.17))
-        .press_scale(0.94)
-        .hover_fill(accent.mix(white(), 0.24))
-        .press_fill(accent.mix(ink(), 0.18));
+    let play = play_key(button("play", play_label, play_glyph, Player::toggle), main, theme);
     let center = if audio {
         let prev = s.queue.can_prev(s.settings.play_order) || s.media.time > 3.;
         let next = s.queue.can_next(s.settings.play_order);
@@ -2065,9 +2088,9 @@ pub(super) fn glass_surface(base: El, theme: Theme) -> El {
 /// async commit lag / double-outline ghosting).
 pub(super) fn desktop_glass(theme: Theme, expanded: bool) -> El {
     let base = el().shadow(
-        if expanded { 14. } else { 9. },
-        if expanded { 34. } else { 24. },
-        Color::BLACK.alpha(if expanded { 0.42 } else { 0.34 }),
+        if expanded { 9. } else { 6. },
+        if expanded { 24. } else { 18. },
+        Color::BLACK.alpha(if expanded { 0.28 } else { 0.22 }),
     );
     if !theme.glass {
         return base
@@ -2720,12 +2743,14 @@ pub(super) fn dock(s: &Player, width: f32, x: f32, y: f32, full: bool, theme: Th
     // transitions seamlessly without frame-1 radius or corner-shape discontinuities.
     let radius = if width < COMPACT { 23. } else { 26. };
     let mut glass = glass.radius(radius);
-    if !expanded && live {
+    if !expanded && live && !audio_mode {
         glass = glass.border(1.5, theme.accent.alpha(if stretching { 0.72 } else { 0.54 }));
     }
-    let dock_mode = if audio_mode && !live {
+    // Keep audio mode continuously on `AudioDock` with one stable key so switching tracks or
+    // showing transient feedback never flips shaders/borders mid-flight.
+    let dock_mode = if audio_mode {
         GlassMode::AudioDock
-    } else if !expanded && !audio_mode {
+    } else if !expanded {
         GlassMode::Clear
     } else {
         GlassMode::Island
@@ -2737,7 +2762,7 @@ pub(super) fn dock(s: &Player, width: f32, x: f32, y: f32, full: bool, theme: Th
         dock_mode,
         dock_motion,
         theme,
-        (audio_mode && !live).then_some(s.music_light),
+        audio_mode.then_some(s.music_light),
     );
     glass = glass.child(if audio_mode {
         dock_optics.key("music-dock-light")

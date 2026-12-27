@@ -20,6 +20,7 @@ mod omni_search;
 pub(crate) use omni_search::{OmniCatalog, SearchScope};
 mod pip;
 mod sidebar;
+mod tokens;
 #[cfg(test)]
 pub(crate) use sidebar::SidebarMode;
 pub(crate) use sidebar::{
@@ -195,6 +196,15 @@ fn tnum(size: f32, weight: f32) -> TextStyle {
 
 fn styled_text(value: impl Into<String>, style: TextStyle) -> El {
     text(value.into()).font(style).color(white())
+}
+
+// Share the decoder queue between Home and the playback sidebar. Rune reports
+// visibility after clipping, so rows outside the scroll viewport cost no decode.
+fn request_visible_cover(node: El, key: crate::covers::CoverKey) -> El {
+    node.on_visible(move |s: &mut Player, visible, tx| {
+        s.covers.visible(&key, visible);
+        tx.request_poll();
+    })
 }
 
 fn clock(t: f64) -> String {
@@ -932,7 +942,9 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
         if s.pip {
             root = root.child(pip::view(s, w, h, theme));
         } else if !s.settings_ui.is_open() && !s.omni_overlay && !s.playlist_picker {
-            if s.sidebar_open() && s.media.loaded() && sidebar::is_compact_overlay(w) {
+            let switching_track =
+                s.switching_media || matches!(s.toast, Some((Feedback::Track { .. }, _)));
+            if s.sidebar_open() && (s.media.loaded() || switching_track) && sidebar::is_compact_overlay(w) {
                 root = root.child(sidebar::compact_scrim(w, h, theme));
             }
             if s.controls.visible() && !full && !s.island.quiet_chrome {
@@ -962,7 +974,6 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                         -9.,
                     ));
             }
-            let switching_track = matches!(s.toast, Some((Feedback::Track { .. }, _)));
             let dock_visible = (s.controls.visible() || audio) && !sidebar::hides_dock(s, w, h);
             if (s.media.loaded() || switching_track) && dock_visible {
                 let stage_x = sidebar::right_stage_inset(s, w, full);
@@ -997,7 +1008,7 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                         .child(styled_text(if audio { "正在打开音频…" } else { "正在打开视频…" }, theme.ty_body())),
                 );
             }
-            if s.sidebar_open() && s.media.loaded() {
+            if s.sidebar_open() && (s.media.loaded() || switching_track) {
                 root = root.child(sidebar::view(s, w, h, full, theme));
             }
         }
@@ -1038,9 +1049,14 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
         root = root.child(island);
     }
 
-    if let Some(ctx_menu) = context_menu::view(s, w, h, full, theme) {
-        root = root.child(ctx_menu);
-    }
+    // Persistent host with `Transition::none()` prevents Rune from wrapping retiring
+    // context menus in an isolated offscreen opacity layer that breaks live window backdrop.
+    let ctx_host = el()
+        .key("context-menu-host")
+        .absolute(0., 0.)
+        .size(w, h)
+        .transition(Transition::none());
+    root = root.child(context_menu::view(ctx_host, s, w, h, full, theme));
 
     if let Some((feedback, _)) = &s.toast
         && !matches!(feedback, Feedback::Message(msg) if s.showing_home()
@@ -2130,6 +2146,7 @@ mod tests {
                     name: "收藏".into(),
                     folders: vec!["收藏".into()],
                     files: Vec::new(),
+                    excluded: Vec::new(),
                 });
                 s.library.source = crate::library::HomeSource::Playlist(0);
                 s.library.record_recent("another.mp4".as_ref(), 11., 40.);
@@ -6985,6 +7002,7 @@ mod tests {
             name: "最爱单曲".into(),
             folders: Vec::new(),
             files: vec![std::path::PathBuf::from("林俊杰 - Always Online.flac")],
+            excluded: Vec::new(),
         });
         s.library.playlist_items.push(vec![crate::library::PlaylistMedia {
             path: std::path::PathBuf::from("林俊杰 - Always Online.flac"),
@@ -7274,11 +7292,21 @@ mod tests {
                 ContextMenuKind::Media {
                     path: std::path::PathBuf::from("海边日落.mp4"),
                     playlist_idx: None,
+                    queue_idx: None,
                     is_recent: true,
                 },
                 tx,
             );
         });
+        // Verify context-menu keeps live window backdrop throughout its opening fade
+        // (no retiring parent opacity layer / black flash!).
+        for _ in 0..6 {
+            hrt.frame(1. / 60.);
+            assert!(
+                window_glass(&hrt, "context-menu").is_some(),
+                "context-menu lost its window backdrop during entry"
+            );
+        }
         hrt.frame(0.15);
         assert!(hrt.find("ctx-media-play").is_some());
         assert!(hrt.find("ctx-media-remove-recent").is_some());
@@ -7286,6 +7314,37 @@ mod tests {
         hrt.frame(0.15);
         assert!(hrt.state.library.recent.is_empty());
         assert!(hrt.state.context_menu.is_none());
+
+        // 2b. Home Playlist & Recent real secondary-click menus + universal item removal!
+        let pl_dir = std::env::temp_dir().join(format!("ktp-ctx-pl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pl_dir);
+        std::fs::create_dir_all(&pl_dir).unwrap();
+        let f1 = pl_dir.join("alpha.mp3");
+        let f2 = pl_dir.join("beta.mp3");
+        std::fs::write(&f1, b"ID3dummy1").unwrap();
+        std::fs::write(&f2, b"ID3dummy2").unwrap();
+        hrt.update(|s, tx| {
+            s.library.create_playlist("测试歌单".into(), vec![pl_dir.clone()], Vec::new());
+            s.open_home_drawer(crate::HomeDrawer::Playlist, tx);
+        });
+        hrt.frame(0.35);
+        let (rx, ry) = hrt.find("playlist-item-0").expect("playlist row mounted on Home");
+        hrt.secondary_down(rx, ry);
+        hrt.frame(1. / 60.);
+        hrt.secondary_up(rx, ry);
+        hrt.frame(0.15);
+        assert!(
+            hrt.find("ctx-media-remove-playlist").is_some(),
+            "right-clicking Home playlist row must offer remove option"
+        );
+        tap(&mut hrt, "ctx-media-remove-playlist");
+        hrt.frame(0.15);
+        assert_eq!(
+            hrt.state.library.playlist_media.len(),
+            1,
+            "removing a folder-sourced item from playlist must exclude it persistently"
+        );
+        let _ = std::fs::remove_dir_all(&pl_dir);
 
         // 3. Playlist context menu: Esc dismisses cleanly.
         hrt.update(|s, tx| {
@@ -7306,7 +7365,38 @@ mod tests {
         hrt.frame(0.15);
         assert!(hrt.state.context_menu.is_none());
 
-        // 4. PiP context menu renders compact 4-item actions.
+        // 4. Queue removal & track-switch stability: switching tracks while sidebar is open
+        // keeps sidebar + expanded dock mounted continuously (no collapse/unmount flicker).
+        rt.update(|s, tx| {
+            s.ready = true;
+            s.queue.items = vec![
+                std::path::PathBuf::from("track-a.mp3"),
+                std::path::PathBuf::from("track-b.mp3"),
+                std::path::PathBuf::from("track-c.mp3"),
+            ];
+            s.queue.index = 0;
+            s.toggle_sidebar_pinned(tx);
+        });
+        rt.frame(0.2);
+        assert!(rt.state.sidebar_open());
+        assert!(rt.state.island.expanded);
+        rt.update(|s, tx| {
+            s.open_queue_index(1, None, tx);
+        });
+        rt.frame(1. / 60.);
+        assert!(rt.state.switching_media, "switching_media stays true while Opening");
+        assert!(rt.state.island.expanded, "dock stays expanded when switching tracks in open sidebar");
+        assert!(rt.find("left-sidebar").is_some(), "sidebar must not unmount during track switch");
+        assert!(rt.find("dock").is_some(), "dock must not unmount during track switch");
+
+        // Remove non-playing queue item via queue right-click action.
+        rt.update(|s, tx| {
+            s.remove_from_queue(2, tx);
+        });
+        rt.frame(0.15);
+        assert_eq!(rt.state.queue.items.len(), 2);
+
+        // 5. PiP context menu renders compact 4-item actions.
         rt.update(|s, tx| {
             s.pip = true;
             s.open_context_menu(120., 80., ContextMenuKind::Pip, tx);

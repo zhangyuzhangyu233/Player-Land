@@ -57,8 +57,9 @@ const REST_RIGHT_PAD: f32 = 20.;
 const EXP_W: f32 = 376.;
 const EXP_H: f32 = 158.;
 const COVER_EXP: f32 = 56.;
-const EXP_META_LEFT: f32 = 16. + COVER_EXP + 14.;
-const EXP_RIGHT_PAD: f32 = 18.;
+const EXP_INSET: f32 = 14.;
+const EXP_META_LEFT: f32 = EXP_INSET + COVER_EXP + 14.;
+const EXP_RIGHT_PAD: f32 = 16.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AnchorX {
@@ -350,13 +351,14 @@ impl AudioIslandSnapshot {
         }
     }
 
-    fn same_visual(&self, other: &Self) -> bool {
+    fn same_visual(&self, other: &Self, track_time: bool) -> bool {
         let same_color = |a: Color, b: Color| {
             (a.r - b.r).abs() < 1e-3
                 && (a.g - b.g).abs() < 1e-3
                 && (a.b - b.b).abs() < 1e-3
                 && (a.a - b.a).abs() < 1e-3
         };
+        let time_same = !track_time || (self.time - other.time).abs() < 0.05;
         self.settings == other.settings
             && same_color(self.adaptive.accent, other.adaptive.accent)
             && same_color(self.adaptive.wash, other.adaptive.wash)
@@ -365,7 +367,7 @@ impl AudioIslandSnapshot {
             && self.light == other.light
             && self.ended == other.ended
             && self.loaded == other.loaded
-            && (self.time - other.time).abs() < 0.05
+            && time_same
             && (self.duration - other.duration).abs() < 0.01
             && (self.volume - other.volume).abs() < 0.05
             && self.muted == other.muted
@@ -483,7 +485,12 @@ impl AudioOverlayState {
         if next.playing {
             super::desktop_backdrop::request_refresh(false);
         }
-        if self.snap.same_visual(&next) {
+        // Only the expanded card displays the scrub timeline & clock; when collapsed to the
+        // resting lyric pill, ignore mpv's 20Hz time ticks while keeping `snap.time` up to date
+        // silently so expanding shows the exact live timestamp on frame 1.
+        let show_timeline = self.hovered || self.search_open || self.scrub.is_some();
+        if self.snap.same_visual(&next, show_timeline) {
+            self.snap.time = next.time;
             self.snap.search_catalog = next.search_catalog;
             return false;
         }
@@ -1146,7 +1153,12 @@ fn cover_disc<S: 'static>(
     let accent = theme.accent;
     let has_art = snap.cover.is_some() || (snap.album_art_only && snap.surface.is_some());
     let art_rounded_rect = has_art && expanded;
-    let radius = if art_rounded_rect { 12. } else { size * 0.5 };
+    // Exact Apple concentric corner: outer shell 26pt - 14pt inset = 12pt inner radius.
+    let radius = if art_rounded_rect {
+        tokens::concentric(tokens::RADIUS_4XL, EXP_INSET)
+    } else {
+        size * 0.5
+    };
     let mut artwork = if let Some(pixels) = &snap.cover {
         el().size(size, size).pixels_fit(pixels, SurfaceFit::Fill)
     } else if snap.album_art_only
@@ -1862,8 +1874,8 @@ fn resting_content(
         stage = stage.frame_motion(Curve::Spring(island_spring));
     }
 
-    // Let the lyric node play the user's selected LyricMotion (LineRoll or GlyphReel)
-    // fresh every time the island collapses back to resting!
+    // Douasa §05 Three-Phase Liquid Morph: hide resting content rapidly before shell stretches,
+    // and reveal it cleanly after the shell settles back to a pill.
     let mut resting = el()
         .key("audio-resting-body")
         .size(sw, PILL_H)
@@ -1871,8 +1883,16 @@ fn resting_content(
     if theme.motion {
         resting = resting
             .frame_motion(Curve::Spring(island_spring))
-            .transition(Transition::opacity())
-            .transition_motion(Curve::tween(0.095, Easing::ENTER), Curve::linear(0.045));
+            .transition(Transition::scale(0.97).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.14, Easing::ENTER),
+                Curve::tween(0.065, Easing::EASE_OUT),
+            )
+            .transition_opacity_motion(
+                Curve::tween(0.13, Easing::ENTER),
+                Curve::tween(0.06, Easing::EASE_OUT),
+            )
+            .enter_delay(0.05);
     }
     resting
 }
@@ -1915,21 +1935,34 @@ fn volume_pod<S: 'static>(
         Spring::new(0.36, 0.16)
     });
     let pod_motion = theme.motion.then_some(curve);
-    let mut pod = transport::style_volume_pod(
-        el().key("audio-volume-pod")
-            .absolute(-3. * mag, (row_h - height) * 0.5)
-            .size(width, height)
-            .radius(radius)
-            .clip_rounded(radius),
-        "audio-volume-pod-glass",
-        width,
-        height,
-        open,
-        mag,
-        accent,
-        pod_motion,
-        theme,
-    )
+    // Douasa "No Glass-on-Glass" + optical readability over clear lower crystal:
+    // use a subtle smoked dark circular backing (`black 0.30` + crisp `0.5pt` hairline)
+    // so the white speaker glyph stays razor-sharp even when bold black text on white paper
+    // passes right behind the clear bottom glass.
+    let base_pod = el()
+        .key("audio-volume-pod")
+        .absolute(-3. * mag, (row_h - height) * 0.5)
+        .size(width, height)
+        .radius(radius)
+        .clip_rounded(radius);
+    let mut pod = if open {
+        transport::style_volume_pod(
+            base_pod,
+            "audio-volume-pod-glass",
+            width,
+            height,
+            open,
+            mag,
+            accent,
+            pod_motion,
+            theme,
+        )
+    } else {
+        base_pod
+            .fill(Color::BLACK.alpha(0.30))
+            .border(tokens::HAIRLINE, white().alpha(0.20))
+            .hover(Color::BLACK.alpha(0.44))
+    }
     .on_hover_change(move |s: &mut S, over, tx| {
         dispatch(s, IslandAction::VolumeHover(over), tx);
     });
@@ -2020,10 +2053,10 @@ fn expanded_card<S: 'static>(
 ) -> El {
     let ct = theme.compact_scale();
     let accent = theme.accent;
-    let pad_x = 16.0_f32;
-    let top_y = 14.0_f32;
-    let close_sz = 28.0_f32;
-    let top_gap = 4.0_f32;
+    let pad_x = EXP_INSET;
+    let top_y = EXP_INSET;
+    let close_sz = tokens::CTRL_SM;
+    let top_gap = 6.0_f32;
     let close_x = sw - pad_x - close_sz;
     let search_x = close_x - top_gap - close_sz;
 
@@ -2037,11 +2070,12 @@ fn expanded_card<S: 'static>(
     };
 
     // Indices for the shared hover plate: 1=close, 2=search, 3=prev, 4=next, 5=order.
+    // The shared plate follows the pointer. Keep both glyphs unframed at rest.
     let search_btn = plated(
         island_btn(
             "audio-search",
             "一切皆可搜",
-            icon(&SEARCH, 13.5).color(white().alpha(0.76)),
+            icon(&SEARCH, 15.).color(white().alpha(0.90)),
             IslandAction::ToggleSearch,
             dispatch,
         )
@@ -2053,7 +2087,7 @@ fn expanded_card<S: 'static>(
         island_btn(
             "audio-close",
             "关闭窗口",
-            icon(&CLOSE, 13.).color(white().alpha(0.72)),
+            icon(&CLOSE, 14.).color(white().alpha(0.88)),
             IslandAction::Quit,
             dispatch,
         )
@@ -2190,7 +2224,7 @@ fn expanded_card<S: 'static>(
     let top_actions_w = badge_reserve + close_sz + top_gap + close_sz;
     let mut top_right = el()
         .key("audio-exp-top-actions")
-        .absolute(search_x - badge_reserve, top_y - 2.)
+        .absolute(search_x - badge_reserve, top_y)
         .size(top_actions_w, close_sz)
         .on_hover_change(move |s: &mut S, over, tx| {
             if !over {
@@ -2334,8 +2368,9 @@ fn expanded_card<S: 'static>(
                 el().size(track_w, 4.)
                     .absolute(0., 9.)
                     .radius(2.)
-                    .fill(white().alpha(0.22))
-                    .group_fill(white().alpha(0.32)),
+                    .fill(Color::BLACK.alpha(0.28))
+                    .border(tokens::HAIRLINE, white().alpha(0.18))
+                    .group_fill(Color::BLACK.alpha(0.38)),
             )
             .child(
                 el().key("audio-scrub-played")
@@ -2357,7 +2392,7 @@ fn expanded_card<S: 'static>(
                     .w(clock_w)
                     .h(20.)
                     .center_y()
-                    .child(styled_text(clock(cur), time_style).color(white().alpha(0.80))),
+                    .child(styled_text(clock(cur), time_style).color(white().alpha(0.92))),
             )
             .child(scrub_rail)
             .child(
@@ -2366,7 +2401,7 @@ fn expanded_card<S: 'static>(
                     .h(20.)
                     .justify_end()
                     .center_y()
-                    .child(styled_text(clock(dur), time_style).color(white().alpha(0.56))),
+                    .child(styled_text(clock(dur), time_style).color(white().alpha(0.84))),
             )
     };
 
@@ -2407,7 +2442,7 @@ fn expanded_card<S: 'static>(
             motion_icons::track_icon(
                 false,
                 snap.track_impulse,
-                white().alpha(if snap.can_prev { 0.94 } else { 0.34 }),
+                white().alpha(if snap.can_prev { 0.98 } else { 0.42 }),
                 18.,
                 theme,
             ),
@@ -2415,7 +2450,9 @@ fn expanded_card<S: 'static>(
             dispatch,
         )
         .size(prev_w, prev_w)
-        .radius(prev_w * 0.5),
+        .radius(prev_w * 0.5)
+        .fill(Color::BLACK.alpha(0.22))
+        .border(tokens::HAIRLINE, white().alpha(0.14)),
         3,
     )
     .absolute(center_x, (play_d - prev_w) * 0.5);
@@ -2426,20 +2463,14 @@ fn expanded_card<S: 'static>(
         play_glyph,
         IslandAction::TogglePlay,
         dispatch,
-    )
-    .size(play_d, play_d)
-    .radius(play_d * 0.5)
-    .fill(accent)
-    .shadow(3., 12., accent.alpha(0.24))
-    .hover_fill(accent.mix(white(), 0.22))
-    .press_fill(accent.mix(ink(), 0.18))
-    .press_scale(0.93)
-    .on_hover_change(move |s: &mut S, over, tx| {
-        if over {
-            dispatch(s, IslandAction::ButtonHover(None), tx);
-        }
-    })
-    .absolute(center_x + prev_w + center_gap, 0.);
+    );
+    let play_btn = transport::play_key(play_btn, play_d, theme)
+        .on_hover_change(move |s: &mut S, over, tx| {
+            if over {
+                dispatch(s, IslandAction::ButtonHover(None), tx);
+            }
+        })
+        .absolute(center_x + prev_w + center_gap, 0.);
 
     let next_btn = plated(
         island_btn(
@@ -2448,7 +2479,7 @@ fn expanded_card<S: 'static>(
             motion_icons::track_icon(
                 true,
                 snap.track_impulse,
-                white().alpha(if snap.can_next { 0.94 } else { 0.34 }),
+                white().alpha(if snap.can_next { 0.98 } else { 0.42 }),
                 18.,
                 theme,
             ),
@@ -2456,7 +2487,9 @@ fn expanded_card<S: 'static>(
             dispatch,
         )
         .size(prev_w, prev_w)
-        .radius(prev_w * 0.5),
+        .radius(prev_w * 0.5)
+        .fill(Color::BLACK.alpha(0.22))
+        .border(tokens::HAIRLINE, white().alpha(0.14)),
         4,
     )
     .absolute(
@@ -2464,6 +2497,7 @@ fn expanded_card<S: 'static>(
         (play_d - prev_w) * 0.5,
     );
 
+    let order_glyph_col = accent.mix(white(), 0.24);
     let order_btn = plated(
         island_btn(
             "audio-order",
@@ -2471,7 +2505,7 @@ fn expanded_card<S: 'static>(
             motion_icons::order_icon(
                 snap.play_order,
                 snap.order_pulse,
-                accent,
+                order_glyph_col,
                 18.,
                 theme,
             ),
@@ -2479,7 +2513,9 @@ fn expanded_card<S: 'static>(
             dispatch,
         )
         .size(side_btn, side_btn)
-        .radius(side_btn * 0.5),
+        .radius(side_btn * 0.5)
+        .fill(Color::BLACK.alpha(0.30))
+        .border(tokens::HAIRLINE, white().alpha(0.20)),
         5,
     )
     .absolute(order_x, (play_d - side_btn) * 0.5);
@@ -2538,12 +2574,20 @@ fn expanded_card<S: 'static>(
         .child(controls);
 
     if theme.motion {
+        // Douasa §05 Three-Phase Liquid Morph: fade out fast before collapse, float in gently
+        // with ±4pt vertical lift once the superellipse shell blooms open.
         body = body
             .frame_motion(Curve::Spring(island_spring))
-            .transition(Transition::offset(0., -7.).combined(Transition::opacity()))
-            .transition_motion(Curve::Spring(REBOUND), Curve::linear(0.045))
-            .transition_opacity_motion(Curve::tween(0.11, Easing::ENTER), Curve::linear(0.045))
-            .enter_delay(0.022);
+            .transition(Transition::offset(0., -4.).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::Spring(REBOUND),
+                Curve::tween(0.065, Easing::EASE_OUT),
+            )
+            .transition_opacity_motion(
+                Curve::tween(0.15, Easing::ENTER),
+                Curve::tween(0.06, Easing::EASE_OUT),
+            )
+            .enter_delay(0.055);
     } else {
         body = body.transition(Transition::none()).mount_whole();
     }
@@ -3105,10 +3149,10 @@ fn render_capsule<S: 'static>(
         resting_content(snap, sw, text_left, slot_w, island_spring, theme)
     };
 
-    // Constant 26pt radius across both collapsed 40pt pill (`min(26, 20) == 20pt` exact
-    // semicircle!) and expanded 158pt card (`26pt`), keeping `surface`, `audio-content-clip`,
-    // and `glisse_glass.wgsl` 100% locked in geometry on every intermediate morph frame.
-    let radius = 26.;
+    // Constant 26pt superellipse radius (`tokens::RADIUS_4XL`) across both collapsed 40pt pill
+    // (`min(26, 20) == 20pt` exact semicircle!) and expanded 158pt card (`26pt`), keeping
+    // `surface`, `audio-content-clip`, and `glisse_glass.wgsl` 100% locked on every morph frame.
+    let radius = tokens::RADIUS_4XL;
     let mut surface = transport::desktop_glass(theme, show_expanded)
         .key("audio-island-surface")
         .role("region")
@@ -3117,6 +3161,7 @@ fn render_capsule<S: 'static>(
         .absolute(sx, sy)
         .size(sw, sh)
         .radius(radius)
+        .continuous_corners()
         .on_hover_change(move |s: &mut S, over, tx| {
             dispatch(
                 s,
@@ -3173,12 +3218,13 @@ fn render_capsule<S: 'static>(
         .absolute(0., 0.)
         .size(sw, sh)
         .radius(radius)
+        .continuous_corners()
         .clip_rounded(radius)
         .child(content);
     if !show_drop && !showing_live && !search_open {
-        // Inset the disc inside the left semicircle without moving the lyric stage.
+        // Inset the disc concentrically: (14, 14) inside 26pt outer radius -> 12pt cover radius.
         let (cover_sz, cover_x, cover_y) = if show_expanded {
-            (COVER_EXP, 16., 14.)
+            (COVER_EXP, EXP_INSET, EXP_INSET)
         } else {
             (COVER_REST, COVER_INSET, COVER_INSET)
         };
@@ -3343,4 +3389,62 @@ pub(crate) fn overlay_view(st: &AudioOverlayState, cx: &mut Cx<AudioOverlayState
         *surface = island;
     }
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_overlay_ignores_time_ticks_but_tracks_time_lyrics_and_hover_instantly() {
+        let mut st = AudioOverlayState::default();
+        let mut snap = AudioIslandSnapshot::default();
+        snap.loaded = true;
+        snap.playing = true;
+        snap.duration = 240.0;
+        snap.time = 10.0;
+        snap.lyric = Some((0, "第一句歌词".into()));
+        st.snap = snap.clone();
+
+        // Collapsed resting pill: 20Hz time advances do NOT require overlay redraws.
+        let mut tx = Tx::default();
+        let mut redraws_collapsed = 0u32;
+        for step in 1..=200 {
+            let mut next = snap.clone();
+            next.time = 10.0 + step as f64 * 0.05;
+            if st.apply(next, &mut tx) {
+                redraws_collapsed += 1;
+            }
+        }
+        assert_eq!(
+            redraws_collapsed, 0,
+            "collapsed pill must skip pure mpv time-tick redraws"
+        );
+        assert!(
+            (st.snap.time - 20.0).abs() < 1e-6,
+            "collapsed pill must still track live time silently for instant hover reveal"
+        );
+
+        // New lyric line while collapsed MUST trigger an immediate redraw.
+        let mut next_lyric = st.snap.clone();
+        next_lyric.lyric = Some((1, "第二句歌词".into()));
+        assert!(st.apply(next_lyric, &mut tx));
+
+        // Hovering expands and redraws on live timeline ticks.
+        dispatch_overlay(
+            &mut st,
+            IslandAction::CapsuleHover {
+                over: true,
+                resting_w: 240.0,
+            },
+            &mut tx,
+        );
+        assert!(st.hovered);
+        let mut next_tick = st.snap.clone();
+        next_tick.time += 0.25;
+        assert!(
+            st.apply(next_tick, &mut tx),
+            "expanded hovered card must redraw timeline when time advances"
+        );
+    }
 }

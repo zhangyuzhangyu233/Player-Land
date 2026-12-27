@@ -1,6 +1,6 @@
 {
   "name": "player-land",
-  "version": "0.1.5-rc.1",
+  "version": "0.1.5",
   "description": "Player Land — Native Rust + Apple Liquid Glass media player for Windows (CLI launcher & installer)",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

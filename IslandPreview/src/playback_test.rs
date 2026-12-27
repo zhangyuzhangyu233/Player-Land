@@ -49,84 +49,108 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
         s.settings.scheme = rune::ColorScheme::Light;
         tx.set_color_scheme(s.settings.scheme);
         tx.resize_window_instant((992., 558.));
-        STEP.set(200);
+        STEP.set(300);
         NEXT.set(now + 0.5);
         return true;
     }
-    if (200..=212).contains(&i) {
+    if (300..=322).contains(&i) {
         match i {
-            200 => {
+            300 => {
                 tx.resize_window_instant((994., 558.));
                 snapshot(tx, "welcome-light");
             }
-            201 => {
+            301 => {
                 s.open_playlist_modal(tx);
                 tx.resize_window_instant((992., 558.));
             }
-            202 => {
+            302 => {
                 tx.resize_window_instant((994., 558.));
                 snapshot(tx, "playlist-modal-light");
             }
-            203 => {
+            303 => {
                 s.settings.scheme = rune::ColorScheme::Dark;
                 tx.set_color_scheme(s.settings.scheme);
                 tx.resize_window_instant((992., 558.));
             }
-            204 => {
+            304 => {
                 tx.resize_window_instant((994., 558.));
                 snapshot(tx, "playlist-modal-dark");
             }
-            205 => {
+            305 => {
                 s.close_playlist_modal(tx);
                 tx.resize_window_instant((992., 558.));
             }
-            206 => {
+            306 => {
                 tx.resize_window_instant((994., 558.));
                 snapshot(tx, "welcome-dark");
             }
-            207 => {
+            307 => {
                 s.settings.scheme = rune::ColorScheme::Light;
                 tx.set_color_scheme(s.settings.scheme);
-                s.library
-                    .record_recent(std::path::Path::new("Lost.mp4"), 101., 199.);
-                s.library
-                    .record_recent(std::path::Path::new("Linkin Park - Lost.flac"), 58., 199.);
-                s.library
-                    .record_recent(std::path::Path::new("Astra-1080p60.mp4"), 1., 45.);
+                for (file, elapsed, duration) in [
+                    ("电影原声.mp3", 19., 92.),
+                    ("潮汐之外 · 海岸观测记录 第十二集 4K HEVC 中文字幕.mkv", 3., 12.),
+                    ("潮汐之外 · 弦月.mp3", 58., 284.),
+                ] {
+                    s.library.record_recent(std::path::Path::new(file), elapsed, duration);
+                }
+                s.toggle_home_drawer(HomeDrawer::Recent, tx);
                 tx.resize_window_instant((992., 558.));
             }
-            208 => {
+            308 => {
                 tx.resize_window_instant((994., 558.));
                 snapshot(tx, "home-light");
             }
-            209 => {
+            309 => {
                 s.settings.scheme = rune::ColorScheme::Dark;
                 tx.set_color_scheme(s.settings.scheme);
                 tx.resize_window_instant((992., 558.));
             }
-            210 => {
+            310 => {
                 tx.resize_window_instant((994., 558.));
                 snapshot(tx, "home-dark");
             }
-            211 => {
-                s.library.clear_recent();
+            311 => {
+                s.dismiss_home_panels(tx);
                 s.settings.scheme = rune::ColorScheme::Light;
                 tx.set_color_scheme(s.settings.scheme);
                 tx.resize_window_instant((400., 280.));
             }
-            212 => {
+            312 => {
                 tx.resize_window_instant((402., 280.));
                 snapshot(tx, "welcome-compact");
             }
+            313 => {
+                s.home_search = TextEdit::new("潮汐");
+                tx.focus_when_shown("home-search", true);
+                tx.resize_window_instant((400., 310.));
+            }
+            314 => snapshot(tx, "search-compact"),
+            315 => tx.resize_window_instant((992., 558.)),
+            316 => snapshot(tx, "search-light"),
+            317 => {
+                s.dismiss_home_panels(tx);
+                s.open_settings(SettingsTab::Appearance, tx);
+                tx.resize_window_instant((996., 600.));
+            }
+            318 => snapshot(tx, "settings-home"),
+            319 => {
+                s.settings.scheme = rune::ColorScheme::Dark;
+                tx.set_color_scheme(s.settings.scheme);
+                tx.resize_window_instant((400., 380.));
+            }
+            320 => snapshot(tx, "settings-compact"),
+            321 => tx.resize_window_instant((1080., 680.)),
+            322 => snapshot(tx, "settings-dark"),
             _ => {}
         }
         STEP.set(i + 1);
         NEXT.set(now + 0.45);
         return true;
     }
-    if i == 213 {
+    if i == 323 {
         tx.close_window();
-        STEP.set(214);
+        STEP.set(324);
         return true;
     }
     // Optional silent audio fixture with attached artwork and a timed sidecar.
@@ -424,6 +448,13 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
         let current = &s.library.recent[0];
         let key = covers::CoverKey::new(&s.library, &current.path);
         if s.covers.get(&key).is_none() {
+            assert!(s.covers.pending(&key), "recent thumbnail missing from decoder queue");
+            if i == 39 {
+                // Background playback keeps the live surface. Only stopping the
+                // video (step 45) transfers a frame to the returning Home view.
+                assert!(s.has_background_playback() && s.return_frame.is_none());
+                return dirty;
+            }
             let held = s
                 .return_frame
                 .as_ref()
@@ -535,11 +566,37 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             snapshot(tx, "expanded");
         }
         19 => {
+            s.toggle_sidebar_pinned(tx);
+            tx.resize_window_instant((992., 558.));
+            STEP.set(190);
+            NEXT.set(now + 0.5);
+            return true;
+        }
+        190 => {
+            assert!(s.sidebar_open());
+            // Opening a clip directly bypasses the Home list. The sidebar must
+            // request its own visible thumbnail even with an empty artwork cache.
+            let path = s.media.file.as_deref().expect("paused video");
+            let key = covers::CoverKey::new(&s.library, path);
+            if s.covers.pending(&key) {
+                return dirty;
+            }
+            assert!(s.covers.get(&key).is_some(), "missing sidebar video thumbnail");
+            snapshot(tx, "video-sidebar");
+            STEP.set(191);
+            NEXT.set(now + 0.4);
+            return true;
+        }
+        191 => {
+            s.close_sidebar(tx);
             // Video is paused so unmuting to 76% emits no audio while showcasing the liquid-fill pod.
             s.send(Command::Mute(false));
             s.change_volume(76., tx);
             s.expand_volume_for(2.0, tx);
             tx.resize_window_instant((992., 558.));
+            STEP.set(20);
+            NEXT.set(now + 0.5);
+            return true;
         }
         20 => {
             assert!(s.island.expanded && s.island.volume_expanded);
@@ -692,9 +749,12 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             s.key(&Key::Escape.into(), tx);
         }
         44 => {
+            // Exercise the stopped-video return path. Step 39 already covers background playback.
+            s.settings.background_playback = false;
             s.key(&Key::Command('w').into(), tx);
         }
         45 => {
+            s.settings.background_playback = true;
             assert_eq!(s.library.recent.len(), 1);
             tx.resize_window_instant((994., 558.));
             snapshot(tx, "replayed");
@@ -1068,7 +1128,7 @@ pub(super) fn native_player() {
     let expected = if std::env::var_os("KTP_TEST_EQ_SHOWCASE").is_some() {
         240
     } else if std::env::var_os("KTP_TEST_HOME_SHOWCASE").is_some() {
-        213
+        323
     } else if std::env::var_os("KTP_TEST_SONG").is_some() {
         102
     } else if std::env::var_os("KTP_TEST_CLIP").is_some() {

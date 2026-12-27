@@ -2,7 +2,7 @@ use super::super::*;
 use super::catalog::{self, INDEX, SettingItem, TABS};
 use super::controls::{
     about_info_card, action_row, choice_row, dropdown_row, glass_tuning_section, pinned_actions_row,
-    rgb_section, section_title, setting_card, shortcut_card, toggle_row,
+    rgb_section, section_title, setting_group, shortcut_card, toggle_row,
 };
 use crate::{
     SettingsTab,
@@ -43,10 +43,10 @@ fn about_overview_section(s: &Player, width: f32, wide: bool, theme: Theme) -> E
         .child(styled_text("Player Land", theme.ty_heading()).color(theme.fg))
         .child(version_badge);
     if s.settings.experimental_mode {
-        let rc_color = Color::srgb(if theme.light { 0xb45309 } else { 0xfbbf24 });
+        let rc_color = tokens::semantic_amber(theme.light);
         title_row = title_row.child(
             el().px(7.)
-                .h((20. * ls.clamp(0.95, 1.1)).round())
+                .h((tokens::CTRL_XS * ls.clamp(0.95, 1.1)).round())
                 .center()
                 .radius(6.)
                 .fill(rc_color.alpha(if theme.light { 0.12 } else { 0.18 }))
@@ -61,7 +61,7 @@ fn about_overview_section(s: &Player, width: f32, wide: bool, theme: Theme) -> E
         .child(styled_text("本地视频与音乐播放器", theme.ty_sub()).color(theme.fg.alpha(0.64)));
 
     let hero_card = if inner_w >= 292. {
-        setting_card(width, theme).px(16.).py(16.).child(
+        setting_group(width).px(16.).py(16.).child(
             row()
                 .w(inner_w)
                 .gap(14.)
@@ -70,7 +70,7 @@ fn about_overview_section(s: &Player, width: f32, wide: bool, theme: Theme) -> E
                 .child(hero_info),
         )
     } else {
-        setting_card(width, theme).px(16.).py(16.).child(
+        setting_group(width).px(16.).py(16.).child(
             col()
                 .w(inner_w)
                 .gap(10.)
@@ -605,7 +605,7 @@ pub(super) fn render_item(
                 "随时按 F2 可在当前画面上弹出液态玻璃设置弹窗，点击弹窗外区域或按 Esc 即可快速返回。",
                 "拖放打开：支持拖入受支持的视频、音频、文件夹或外挂字幕，自动过滤压缩包等非媒体文件。",
             ];
-            let mut card = setting_card(width, theme).px(16.).py(12.).gap(7.);
+            let mut card = setting_group(width).px(16.).py(12.).gap(7.);
             for tip in tips {
                 card = card.child(styled_text(tip, theme.ty_sub()).color(theme.fg.alpha(0.68)));
             }
@@ -774,19 +774,18 @@ fn voice_input_section(s: &Player, width: f32, theme: Theme) -> El {
         .child(header_right);
 
     let divider_color = theme.fg.alpha(if theme.light { 0.075 } else { 0.08 });
-    let mut card = setting_card(width, theme)
+    let mut card = setting_group(width)
         .key("voice-input-card")
         .child(header_row);
 
     // Module lifecycle row: local import (when not installed) or version + clean uninstall (when installed).
     let lifecycle_row = if let VoiceInstallState::Installed { version } = &s.voice.install {
-        let uninstall_fg = Color::srgb(if theme.light { 0xc62828 } else { 0xff8a80 });
-        let btn_h = (28. * ls).round();
+        let uninstall_fg = tokens::semantic_coral(theme.light);
+        let btn_h = (tokens::CTRL_SM * ls).round();
         row()
             .w(width)
             .px(16.)
             .py(10.)
-            .border_sides([1., 0., 0., 0.], divider_color)
             .center_y()
             .justify_between()
             .child(
@@ -795,7 +794,7 @@ fn voice_input_section(s: &Player, width: f32, theme: Theme) -> El {
                     else { format!("API 模块 v{version} · 卸载会清除听写配置") },
                     theme.ty_caption(),
                 )
-                .color(theme.fg.alpha(0.56))
+                .color(theme.fg.alpha(0.54))
                 .w((inner_w - 92.).max(100.))
                 .wrap(),
             )
@@ -815,8 +814,8 @@ fn voice_input_section(s: &Player, width: f32, theme: Theme) -> El {
                 .press_scale(0.96),
             )
     } else {
-        let btn_h = (28. * ls).round();
-        let err_color = Color::srgb(if theme.light { 0xb43222 } else { 0xffa698 });
+        let btn_h = (tokens::CTRL_SM * ls).round();
+        let err_color = tokens::semantic_coral(theme.light);
         let download = if downloading {
             el()
                 .key("voice-download-busy")
@@ -846,14 +845,13 @@ fn voice_input_section(s: &Player, width: f32, theme: Theme) -> El {
             VoiceInstallState::Failed(err) => (err.clone(), err_color),
             _ => (
                 "离线听写已内置".to_owned(),
-                theme.fg.alpha(0.56),
+                theme.fg.alpha(0.54),
             ),
         };
         row()
             .w(width)
             .px(16.)
             .py(10.)
-            .border_sides([1., 0., 0., 0.], divider_color)
             .center_y()
             .justify_between()
             .child(
@@ -874,13 +872,13 @@ fn voice_input_section(s: &Player, width: f32, theme: Theme) -> El {
                 )
                 .size(82., btn_h)
                 .radius(btn_h * 0.5)
-                .fill(theme.fg.alpha(if theme.light { 0.06 } else { 0.10 }))
-                .border(1., theme.fg.alpha(if theme.light { 0.10 } else { 0.14 }))
-                .hover(theme.fg.alpha(if theme.light { 0.11 } else { 0.16 }))
+                .fill(theme.fg.alpha(if theme.light { 0.05 } else { 0.09 }))
+                .border(tokens::HAIRLINE, theme.fg.alpha(if theme.light { 0.09 } else { 0.13 }))
+                .hover(theme.fg.alpha(if theme.light { 0.10 } else { 0.15 }))
                 .press_scale(0.96),
             )
     };
-    card = card.child(lifecycle_row);
+    card = card.child(super::controls::hairline(width, theme)).child(lifecycle_row);
 
     if active {
         let field_h = (34. * ls).round();
@@ -1203,7 +1201,7 @@ pub(super) fn page_tab(tab: SettingsTab, s: &Player, width: f32, wide: bool, the
             let repo_w = 72.0_f32;
             let exit_w = 96.0_f32;
             let text_w = (width - 32. - 28. - 10. - repo_w - exit_w - 18.).max(100.);
-            let banner = setting_card(width, theme)
+            let banner = setting_group(width)
                 .key("experimental-banner")
                 .px(16.)
                 .py(12.)
@@ -1298,7 +1296,7 @@ pub(super) fn page_tab(tab: SettingsTab, s: &Player, width: f32, wide: bool, the
                 out = out.child(render_item(it, s, width, wide, theme, false));
             }
         } else {
-            let mut card = setting_card(width, theme);
+            let mut card = setting_group(width);
             for (idx, &it) in sec.items.iter().enumerate() {
                 card = card.child(render_item(it, s, width, wide, theme, idx > 0));
             }
@@ -1321,7 +1319,7 @@ pub(super) fn page_search(
     if matched_indices.is_empty() {
         let clear_style = theme.ty_sub_strong();
         let clear_w = (rune::text::advance("清空搜索", clear_style).ceil() + 26.).max(86.);
-        return setting_card(width, theme)
+        return setting_group(width)
             .key("search-empty")
             .px(20.)
             .py(28.)
@@ -1356,8 +1354,12 @@ pub(super) fn page_search(
         let focus_el = if matches!(entry.tab, SettingsTab::Help | SettingsTab::About) {
             render_item(entry.item, s, width, wide, theme, false)
         } else {
-            setting_card(width, theme)
-                .border(1.25, theme.highlight().alpha(0.45))
+            setting_group(width)
+                .radius(tokens::RADIUS_LG)
+                .continuous_corners()
+                .clip_rounded(tokens::RADIUS_LG)
+                .fill(theme.highlight().alpha(if theme.light { 0.05 } else { 0.08 }))
+                .border(tokens::HAIRLINE, theme.highlight().alpha(0.45))
                 .child(render_item(entry.item, s, width, wide, theme, false))
         };
         let all_style = theme.ty_sub();
@@ -1427,7 +1429,7 @@ pub(super) fn page_search(
                 out = out.child(render_item(it, s, width, wide, theme, false));
             }
         } else {
-            let mut card = setting_card(width, theme);
+            let mut card = setting_group(width);
             for (idx, it) in items.into_iter().enumerate() {
                 card = card.child(render_item(it, s, width, wide, theme, idx > 0));
             }

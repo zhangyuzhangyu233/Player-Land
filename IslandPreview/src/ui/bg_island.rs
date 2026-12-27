@@ -400,37 +400,22 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> El {
             ));
         }
 
-        let play_luma =
-            0.2126 * theme.accent.r + 0.7152 * theme.accent.g + 0.0722 * theme.accent.b;
-        let on_accent = if play_luma > 0.42 {
-            ink()
-        } else {
-            Color::WHITE
-        };
-        controls = controls.child(
-            el().key("bg-island-play")
+        let play = el().key("bg-island-play")
                 .role("button")
                 .label(if playing { "暂停" } else { "播放" })
                 .help(if playing { "暂停" } else { "播放" })
                 .focusable(true)
-                .focus_ring(1.5, 1., theme.accent)
                 .absolute(play_slot.1, 0.)
-                .size(btn_sz, btn_sz)
-                .radius(btn_sz * 0.5)
                 .center()
                 .cursor(Cursor::Pointer)
-                .fill(theme.accent)
-                .hover_fill(theme.accent.mix(white(), 0.12))
-                .press_fill(theme.accent.mix(ink(), 0.16))
-                .press_scale(0.92)
                 .on_hover_change(move |s: &mut Player, over, tx| {
                     if over {
                         s.hover.enter(HoverGroup::BgIsland, play_slot.0, tx);
                     }
                 })
                 .on_press(Player::toggle)
-                .child(motion_icons::playback_icon(playing, on_accent, 15.5, theme)),
-        );
+                .child(motion_icons::playback_icon(playing, ink(), 15.5, theme));
+        controls = controls.child(transport::play_key(play, btn_sz, theme));
 
         if let Some((slot_idx, x)) = next_slot {
             controls = controls.child(ctrl_btn(
@@ -664,6 +649,9 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> El {
             s.hover_bg_island(over, rest_w, tx);
         })
         .on_wheel(Player::bg_wheel)
+        .on_secondary_press(|s: &mut Player, p, tx| {
+            s.open_context_menu(p.x, p.y, context_menu::ContextMenuKind::BackgroundIsland, tx);
+        })
         .child(
             transport::liquid_glass_layer(
                 bar_w,

@@ -2,67 +2,46 @@ use super::super::*;
 use crate::settings::{EqScopeMode, LiquidGlassTuning, PlayOrder, Settings, TextScale};
 use rune::{Drag, Icon, MotionBlur, MotionIntent, Phase, Shadow, Side};
 
-/// Apple macOS 26 Tahoe grouped content card surface over the Liquid Glass modal sheet.
-pub(super) fn card_fill(theme: Theme) -> Color {
-    if theme.light {
-        Color::srgb(0xffffff).alpha(if theme.glass { 0.58 } else { 0.86 })
-    } else {
-        white().alpha(if theme.glass { 0.064 } else { 0.055 })
-    }
-}
-
-pub(super) fn card_border(theme: Theme) -> Color {
-    if theme.light {
-        if theme.high_contrast {
-            theme.fg.alpha(0.22)
-        } else {
-            Color::srgb(0xffffff).alpha(if theme.glass { 0.72 } else { 0.14 })
-        }
-    } else if theme.high_contrast {
-        white().alpha(0.26)
-    } else {
-        white().alpha(if theme.glass { 0.11 } else { 0.09 })
-    }
-}
-
 fn row_divider(theme: Theme) -> Color {
-    theme.fg.alpha(if theme.light { 0.075 } else { 0.08 })
+    tokens::hairline_divider(theme)
+}
+
+/// Indented `0.5pt` Apple/Douasa hairline divider inside a single-layer inset card.
+pub(super) fn hairline(width: f32, theme: Theme) -> El {
+    let inset = tokens::HAIRLINE_INSET;
+    el().w(width)
+        .h(tokens::HAIRLINE)
+        .px(inset)
+        .child(
+            el().size((width - inset * 2.).max(0.), tokens::HAIRLINE)
+                .fill(row_divider(theme)),
+        )
+}
+
+fn with_hairline(width: f32, divider: bool, theme: Theme, item: El) -> El {
+    if divider {
+        col().w(width).child(hairline(width, theme)).child(item)
+    } else {
+        item
+    }
 }
 
 pub(super) fn section_title(width: f32, title: &str, theme: Theme) -> El {
-    let h = (24. * theme.layout_scale()).round();
+    let h = (26. * theme.layout_scale()).round();
     row()
         .size(width, h)
-        .px(4.)
+        .pt(6.)
+        .px(tokens::SPACE_4)
         .center_y()
-        .child(styled_text(title, theme.ty_sub_strong()).color(theme.fg.alpha(0.68)))
+        .child(styled_text(title, TextStyle::new(theme.font_px(13.), 600.)
+            .lh(theme.line_px(18.))).color(theme.fg.alpha(0.88)))
 }
 
-pub(super) fn setting_card(width: f32, theme: Theme) -> El {
-    let mut card = col()
-        .w(width)
-        .radius(15.)
-        .continuous_corners()
-        .clip_rounded(15.)
-        .fill(card_fill(theme))
-        .border(1., card_border(theme));
-    if theme.glass {
-        card = card.box_shadow(Shadow {
-            x: 0.,
-            y: 1.,
-            blur: 0.,
-            spread: 0.,
-            color: white().alpha(if theme.light { 0.78 } else { 0.09 }),
-            inset: true,
-        });
-    }
-    if theme.light {
-        card = card.shadow(2., 8., Color::BLACK.alpha(0.045));
-    }
-    card
+pub(super) fn setting_group(width: f32) -> El {
+    col().w(width)
 }
 
-/// Apple macOS 26 Tahoe full-capsule segmented picker with luminous spring-sliding pill thumb.
+/// Segmented picker with a single selection that moves between choices.
 fn choices<const N: usize>(
     s: &Player,
     theme: Theme,
@@ -80,15 +59,26 @@ fn choices<const N: usize>(
     let bar_h = (32. * theme.layout_scale()).round();
     let pill_h = bar_h - pad * 2.;
     let track_r = bar_h * 0.5;
-    let pill_r = pill_h * 0.5;
+    let pill_r = tokens::concentric(track_r, pad);
     let active_idx = items.iter().position(|(_, next)| *next == current);
 
     let mut wrap = el()
         .size(width, bar_h)
         .radius(track_r)
         .continuous_corners()
-        .fill(theme.fg.alpha(if theme.light { 0.068 } else { 0.088 }))
-        .border(1., theme.fg.alpha(if theme.light { 0.06 } else { 0.08 }))
+        .fill(if theme.light {
+            theme.fg.alpha(0.055)
+        } else {
+            Color::BLACK.alpha(0.28)
+        })
+        .border(
+            tokens::HAIRLINE,
+            if theme.light {
+                theme.fg.alpha(0.065)
+            } else {
+                white().alpha(0.08)
+            },
+        )
         .on_hover_change(move |s: &mut Player, over, tx| {
             if !over {
                 s.hover.leave_group(hover_group, tx);
@@ -102,27 +92,44 @@ fn choices<const N: usize>(
             hover_key,
             [pad + idx as f32 * (cell + gap), pad, cell, pill_h],
             pill_r,
-            theme.fg.alpha(if theme.light { 0.065 } else { 0.085 }),
+            theme.fg.alpha(if theme.light { 0.05 } else { 0.07 }),
             theme,
         ));
     }
     if let Some(idx) = active_idx {
+        // Apple macOS 26 Tahoe elevated neutral-glass segmented thumb (replaces loud colored slabs).
         let mut pill = el()
             .key(active_key)
             .absolute(pad + idx as f32 * (cell + gap), pad)
             .size(cell, pill_h)
             .radius(pill_r)
             .continuous_corners()
-            .fill(theme.highlight())
+            .fill(if theme.light {
+                Color::srgb(0xffffff).alpha(0.94)
+            } else {
+                white().alpha(0.17)
+            })
+            .border(
+                tokens::HAIRLINE,
+                if theme.light {
+                    theme.fg.alpha(0.06)
+                } else {
+                    white().alpha(0.20)
+                },
+            )
             .box_shadow(Shadow {
                 x: 0.,
                 y: 1.,
                 blur: 0.,
                 spread: 0.,
-                color: white().alpha(0.28),
+                color: white().alpha(if theme.light { 0.95 } else { 0.22 }),
                 inset: true,
             })
-            .shadow(2., 8., theme.highlight().alpha(if theme.light { 0.24 } else { 0.30 }));
+            .shadow(
+                1.5,
+                6.,
+                Color::BLACK.alpha(if theme.light { 0.09 } else { 0.28 }),
+            );
         if theme.motion {
             pill = pill
                 .lead(Spring::new(0.20, 0.26), Spring::new(0.39, 0.14))
@@ -145,9 +152,9 @@ fn choices<const N: usize>(
     for (i, (name, next)) in items.into_iter().enumerate() {
         let active = Some(i) == active_idx;
         let fg = if active {
-            if theme.light { white() } else { ink() }
+            if theme.light { theme.fg } else { white() }
         } else {
-            theme.fg.alpha(0.84)
+            theme.fg.alpha(0.66)
         };
         bar = bar.child(
             el().key(format!("{group}-{i}"))
@@ -215,12 +222,12 @@ pub(super) fn choice_row<const N: usize>(
         items,
         s.settings,
     );
-    let mut item = if inline {
+    let item = if inline {
         let text_w = (width - 32. - seg_w - 16.).max(100.);
         row()
             .w(width)
             .px(16.)
-            .py(11.)
+            .py(12.)
             .center_y()
             .justify_between()
             .child(
@@ -230,7 +237,7 @@ pub(super) fn choice_row<const N: usize>(
                     .child(styled_text(title, theme.ty_body()).color(theme.fg).w(text_w).wrap())
                     .child(
                         styled_text(desc, theme.ty_sub())
-                            .color(theme.fg.alpha(0.61))
+                            .color(theme.fg.alpha(0.65))
                             .w(text_w)
                             .wrap(),
                     ),
@@ -240,7 +247,7 @@ pub(super) fn choice_row<const N: usize>(
         col()
             .w(width)
             .px(16.)
-            .py(11.)
+            .py(12.)
             .gap(9.)
             .child(
                 col()
@@ -254,17 +261,14 @@ pub(super) fn choice_row<const N: usize>(
                     )
                     .child(
                         styled_text(desc, theme.ty_sub())
-                            .color(theme.fg.alpha(0.61))
+                            .color(theme.fg.alpha(0.65))
                             .w(width - 32.)
                             .wrap(),
                     ),
             )
             .child(seg)
     };
-    if divider {
-        item = item.border_sides([1., 0., 0., 0.], row_divider(theme));
-    }
-    item
+    with_hairline(width, divider, theme, item)
 }
 
 /// Multi-select per-icon pinning control for the Home search bar's quick actions.
@@ -342,9 +346,9 @@ pub(super) fn pinned_actions_row(
     let mut pills = row().key("pin-search-actions-bar").w(inner_w).gap(gap).center_y();
     for (key, label, glyph, active, next) in items {
         let fg = if active {
-            if theme.light { white() } else { ink() }
+            if theme.light { theme.fg } else { white() }
         } else {
-            theme.fg.alpha(0.76)
+            theme.fg.alpha(0.62)
         };
         let mut pill = el()
             .key(key)
@@ -367,7 +371,7 @@ pub(super) fn pinned_actions_row(
                 row()
                     .center()
                     .gap(5.)
-                    .child(icon(glyph, 13.5).color(fg))
+                    .child(icon(glyph, 13.5).color(if active { accent } else { fg }))
                     .child(
                         styled_text(label, label_style)
                             .color(fg)
@@ -377,21 +381,44 @@ pub(super) fn pinned_actions_row(
             );
         if active {
             pill = pill
-                .fill(accent)
-                .shadow(2., 8., accent.alpha(if theme.light { 0.22 } else { 0.28 }));
+                .fill(if theme.light {
+                    Color::srgb(0xffffff).alpha(0.92)
+                } else {
+                    white().alpha(0.16)
+                })
+                .border(
+                    tokens::HAIRLINE,
+                    if theme.light {
+                        accent.alpha(0.32)
+                    } else {
+                        white().alpha(0.22)
+                    },
+                )
+                .shadow(
+                    1.5,
+                    6.,
+                    Color::BLACK.alpha(if theme.light { 0.08 } else { 0.24 }),
+                );
         } else {
             pill = pill
-                .fill(theme.fg.alpha(if theme.light { 0.055 } else { 0.075 }))
-                .border(1., theme.fg.alpha(if theme.light { 0.08 } else { 0.11 }))
-                .hover(theme.fg.alpha(if theme.light { 0.095 } else { 0.13 }));
+                .fill(if theme.light {
+                    theme.fg.alpha(0.04)
+                } else {
+                    Color::BLACK.alpha(0.20)
+                })
+                .border(
+                    tokens::HAIRLINE,
+                    theme.fg.alpha(if theme.light { 0.065 } else { 0.08 }),
+                )
+                .hover(theme.fg.alpha(if theme.light { 0.075 } else { 0.11 }));
         }
         pills = pills.child(pill);
     }
 
-    let mut block = col()
+    let block = col()
         .w(width)
         .px(16.)
-        .py(11.)
+        .py(12.)
         .gap(9.)
         .child(
             col()
@@ -403,16 +430,13 @@ pub(super) fn pinned_actions_row(
                         "按需选择固定在首页搜索框右侧的快捷入口（仅首页生效，可多选或全部取消）",
                         theme.ty_sub(),
                     )
-                    .color(theme.fg.alpha(0.61))
+                    .color(theme.fg.alpha(0.65))
                     .w(inner_w)
                     .wrap(),
                 ),
         )
         .child(pills);
-    if divider {
-        block = block.border_sides([1., 0., 0., 0.], row_divider(theme));
-    }
-    block
+    with_hairline(width, divider, theme, block)
 }
 
 /// Reusable Apple macOS 26 Tahoe native dropdown trigger row.
@@ -447,21 +471,21 @@ pub(in crate::ui) fn dropdown_block<const N: usize>(
 
     let trigger_fill = if open {
         if theme.light {
-            Color::srgb(0xffffff).alpha(0.94)
+            Color::srgb(0xffffff).alpha(0.92)
         } else {
-            white().alpha(0.15)
+            white().alpha(0.14)
         }
     } else if theme.light {
-        Color::srgb(0xffffff).alpha(0.76)
+        Color::srgb(0xffffff).alpha(0.66)
     } else {
-        white().alpha(0.085)
+        white().alpha(0.075)
     };
     let trigger_border = if open {
-        accent.alpha(if theme.light { 0.65 } else { 0.72 })
+        accent.alpha(if theme.light { 0.52 } else { 0.65 })
     } else if theme.light {
-        theme.fg.alpha(0.11)
+        theme.fg.alpha(0.085)
     } else {
-        white().alpha(0.14)
+        white().alpha(0.11)
     };
 
     let mut trigger = el()
@@ -474,7 +498,7 @@ pub(in crate::ui) fn dropdown_block<const N: usize>(
         .radius(trigger_r)
         .continuous_corners()
         .fill(trigger_fill)
-        .border(1., trigger_border)
+        .border(tokens::HAIRLINE, trigger_border)
         .box_shadow(Shadow {
             x: 0.,
             y: 1.,
@@ -510,7 +534,7 @@ pub(in crate::ui) fn dropdown_block<const N: usize>(
                     icon(if open { &CHEVRON_UP } else { &CHEVRON_DOWN }, 12.).color(if open {
                         accent
                     } else {
-                        theme.fg.alpha(0.56)
+                        theme.fg.alpha(0.65)
                     }),
                 ),
         );
@@ -630,7 +654,7 @@ pub(super) fn voice_mic_dropdown_block(s: &Player, theme: Theme, inner_w: f32) -
                     icon(if open { &CHEVRON_UP } else { &CHEVRON_DOWN }, 12.).color(if open {
                         accent
                     } else {
-                        theme.fg.alpha(0.56)
+                        theme.fg.alpha(0.65)
                     }),
                 ),
         );
@@ -754,13 +778,14 @@ pub(super) fn dropdown_popover(s: &Player, theme: Theme) -> Option<El> {
     let ls = theme.layout_scale();
 
     let menu_w = (164. * ls.clamp(0.95, 1.12)).round();
-    let pad = 5.0_f32;
+    let pad = 4.0_f32;
     let opt_w = menu_w - pad * 2.;
     let opt_h = (30. * ls).round();
     let opt_gap = 2.0_f32;
     let list_h = n as f32 * opt_h + n.saturating_sub(1) as f32 * opt_gap;
     let menu_h = list_h + pad * 2.;
-    let menu_r = 14.0_f32;
+    let menu_r = tokens::RADIUS_LG;
+    let opt_r = tokens::concentric(menu_r, pad);
 
     let mut list_wrap = el()
         .absolute(pad, pad)
@@ -777,7 +802,7 @@ pub(super) fn dropdown_popover(s: &Player, theme: Theme) -> Option<El> {
         list_wrap = list_wrap.child(sliding_plate(
             "settings-dropdown-hover",
             [0., h_idx as f32 * (opt_h + opt_gap), opt_w, opt_h],
-            9.,
+            opt_r,
             theme.fg.alpha(if theme.light { 0.065 } else { 0.10 }),
             theme,
         ));
@@ -797,7 +822,7 @@ pub(super) fn dropdown_popover(s: &Player, theme: Theme) -> Option<El> {
             .gap(8.)
             .center_y()
             .justify_between()
-            .radius(9.)
+            .radius(opt_r)
             .continuous_corners()
             .cursor(Cursor::Pointer)
             .press(theme.fg.alpha(0.11))
@@ -909,13 +934,14 @@ fn voice_mic_popover(s: &Player, theme: Theme) -> El {
         .unwrap_or(0);
 
     let menu_w = (276. * ls.clamp(0.95, 1.12)).round();
-    let pad = 5.0_f32;
+    let pad = 4.0_f32;
     let opt_w = menu_w - pad * 2.;
     let opt_h = (30. * ls).round();
     let opt_gap = 2.0_f32;
     let list_h = n as f32 * opt_h + n.saturating_sub(1) as f32 * opt_gap;
     let menu_h = list_h + pad * 2.;
-    let menu_r = 14.0_f32;
+    let menu_r = tokens::RADIUS_LG;
+    let opt_r = tokens::concentric(menu_r, pad);
 
     let mut list_wrap = el()
         .absolute(pad, pad)
@@ -932,7 +958,7 @@ fn voice_mic_popover(s: &Player, theme: Theme) -> El {
         list_wrap = list_wrap.child(sliding_plate(
             "settings-dropdown-hover",
             [0., h_idx as f32 * (opt_h + opt_gap), opt_w, opt_h],
-            9.,
+            opt_r,
             theme.fg.alpha(if theme.light { 0.065 } else { 0.10 }),
             theme,
         ));
@@ -953,7 +979,7 @@ fn voice_mic_popover(s: &Player, theme: Theme) -> El {
             .gap(8.)
             .center_y()
             .justify_between()
-            .radius(9.)
+            .radius(opt_r)
             .continuous_corners()
             .cursor(Cursor::Pointer)
             .press(theme.fg.alpha(0.11))
@@ -1048,15 +1074,12 @@ pub(super) fn dropdown_row<const N: usize>(
     items: [(&'static str, Settings); N],
     divider: bool,
 ) -> El {
-    let mut item = el()
+    let item = el()
         .w(width)
         .px(16.)
-        .py(11.)
+        .py(12.)
         .child(dropdown_block(s, theme, width - 32., group, title, desc, items, 148.));
-    if divider {
-        item = item.border_sides([1., 0., 0., 0.], row_divider(theme));
-    }
-    item
+    with_hairline(width, divider, theme, item)
 }
 
 /// Apple macOS 26 Tahoe switch with elongated luminous glass capsule thumb.
@@ -1073,15 +1096,11 @@ pub(super) fn toggle_row(
 ) -> El {
     let text_w = (width - 94.).max(80.);
     let mut knob = el()
-        .size(22., 18.)
+        .size(20., 18.)
         .radius(9.)
         .continuous_corners()
         .absolute(if on { 19. } else { 3. }, 3.)
-        .fill(if on && !theme.light {
-            white().alpha(0.96)
-        } else {
-            white()
-        })
+        .fill(white())
         .box_shadow(Shadow {
             x: 0.,
             y: 1.,
@@ -1090,7 +1109,7 @@ pub(super) fn toggle_row(
             color: white().alpha(0.95),
             inset: true,
         })
-        .shadow(1.5, 4., Color::BLACK.alpha(0.20));
+        .shadow(1.5, 4., Color::BLACK.alpha(0.18));
     if theme.motion {
         knob = knob
             .lead(Spring::new(0.18, 0.28), Spring::new(0.34, 0.16))
@@ -1103,24 +1122,24 @@ pub(super) fn toggle_row(
             );
     }
     let switch = el()
-        .size(44., 24.)
+        .size(42., 24.)
         .radius(12.)
         .continuous_corners()
         .fill(if on {
             theme.highlight()
         } else {
-            theme.fg.alpha(if theme.light { 0.18 } else { 0.22 })
+            theme.fg.alpha(if theme.light { 0.15 } else { 0.20 })
         })
         .border(
-            1.,
+            tokens::HAIRLINE,
             if on {
-                white().alpha(0.20)
+                white().alpha(0.22)
             } else {
                 theme.fg.alpha(if theme.light { 0.08 } else { 0.10 })
             },
         )
         .child(knob);
-    let mut item = row()
+    let item = row()
         .key(id)
         .role("button")
         .label(format!("{title}，{}", if on { "已开启" } else { "已关闭" }))
@@ -1128,12 +1147,12 @@ pub(super) fn toggle_row(
         .focus_ring(1.5, 1., theme.highlight())
         .w(width)
         .px(16.)
-        .py(11.)
+        .py(12.)
         .center_y()
         .justify_between()
         .cursor(Cursor::Pointer)
-        .hover(theme.fg.alpha(if theme.light { 0.04 } else { 0.055 }))
-        .press(theme.fg.alpha(0.085))
+        .hover(theme.fg.alpha(if theme.light { 0.035 } else { 0.05 }))
+        .press(theme.fg.alpha(0.075))
         .on_press(move |s: &mut Player, tx: &mut Tx| {
             s.settings_ui.close_dropdown();
             s.apply_settings(next, tx);
@@ -1146,16 +1165,13 @@ pub(super) fn toggle_row(
                 .child(styled_text(title, theme.ty_body()).color(theme.fg).w(text_w).wrap())
                 .child(
                     styled_text(desc, theme.ty_sub())
-                        .color(theme.fg.alpha(0.61))
+                        .color(theme.fg.alpha(0.65))
                         .w(text_w)
                         .wrap(),
                 ),
         )
         .child(switch);
-    if divider {
-        item = item.border_sides([1., 0., 0., 0.], row_divider(theme));
-    }
-    item
+    with_hairline(width, divider, theme, item)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1181,7 +1197,7 @@ pub(super) fn action_row(
             .center()
             .radius(btn_r)
             .fill(theme.fg.alpha(0.04))
-            .border(1., theme.fg.alpha(0.065))
+            .border(tokens::HAIRLINE, theme.fg.alpha(0.065))
             .child(styled_text(btn_label, theme.ty_sub()).color(theme.fg.alpha(0.35)))
     } else {
         button(
@@ -1196,24 +1212,19 @@ pub(super) fn action_row(
         .size(btn_w, btn_h)
         .radius(btn_r)
         .fill(if theme.light {
-            Color::srgb(0xffffff).alpha(0.76)
+            Color::srgb(0xffffff).alpha(0.72)
         } else {
-            white().alpha(0.095)
+            white().alpha(0.085)
         })
-        .border(1., theme.fg.alpha(if theme.light { 0.11 } else { 0.14 }))
-        .box_shadow(Shadow {
-            x: 0.,
-            y: 1.,
-            blur: 0.,
-            spread: 0.,
-            color: white().alpha(if theme.light { 0.85 } else { 0.12 }),
-            inset: true,
-        })
-        .hover(theme.fg.alpha(if theme.light { 0.08 } else { 0.15 }))
-        .press(theme.fg.alpha(0.19))
+        .border(
+            tokens::HAIRLINE,
+            theme.fg.alpha(if theme.light { 0.095 } else { 0.13 }),
+        )
+        .hover(theme.fg.alpha(if theme.light { 0.065 } else { 0.14 }))
+        .press(theme.fg.alpha(0.18))
         .focus_ring(1.5, 1., theme.highlight())
     };
-    let mut item = row()
+    let item = row()
         .w(width)
         .px(16.)
         .py(12.)
@@ -1226,16 +1237,13 @@ pub(super) fn action_row(
                 .child(styled_text(title, theme.ty_body()).color(theme.fg).w(text_w).wrap())
                 .child(
                     styled_text(desc, theme.ty_sub())
-                        .color(theme.fg.alpha(0.61))
+                        .color(theme.fg.alpha(0.65))
                         .w(text_w)
                         .wrap(),
                 ),
         )
         .child(btn);
-    if divider {
-        item = item.border_sides([1., 0., 0., 0.], row_divider(theme));
-    }
-    item
+    with_hairline(width, divider, theme, item)
 }
 
 fn glass_slider_thumb(x: f32, mid_y: f32, fill: Color, theme: Theme) -> El {
@@ -1282,7 +1290,6 @@ pub(super) fn rgb_section(settings: Settings, theme: Theme, width: f32) -> El {
         .px(16.)
         .py(8.)
         .gap(2.)
-        .border_sides([1., 0., 0., 0.], row_divider(theme))
         .child(preview);
     let span = (inner_w - 68.).max(60.);
     let thumb_w = 18.0_f32;
@@ -1364,87 +1371,106 @@ pub(super) fn glass_tuning_section(s: &Player, theme: Theme, width: f32) -> El {
     let ls = theme.layout_scale();
     let tuning = settings.glass_tuning;
     let accent = theme.highlight();
-    let chip_h = (23. * ls.clamp(0.95, 1.1)).round();
+    let chip_h = (26. * ls.clamp(0.95, 1.1)).round();
     let chip_r = chip_h * 0.5;
-    let chip_fg_active = if theme.light { white() } else { ink() };
     let expanded = s.settings_ui.glass_tuning_open;
     let is_custom = tuning != LiquidGlassTuning::CLEAR
         && tuning != LiquidGlassTuning::STANDARD
         && tuning != LiquidGlassTuning::DEEP;
 
-    let mut presets = row().gap(4.).center_y();
+    let mut presets = row()
+        .px(3.)
+        .py(3.)
+        .gap(2.)
+        .center_y()
+        .radius((chip_h + 6.) * 0.5)
+        .continuous_corners()
+        .fill(if theme.light {
+            theme.fg.alpha(0.055)
+        } else {
+            Color::BLACK.alpha(0.28)
+        })
+        .border(
+            tokens::HAIRLINE,
+            if theme.light {
+                theme.fg.alpha(0.065)
+            } else {
+                white().alpha(0.08)
+            },
+        );
     for (key, label, profile) in [
         ("glass-preset-clear", "通透", LiquidGlassTuning::CLEAR),
         ("glass-preset-standard", "标准", LiquidGlassTuning::STANDARD),
         ("glass-preset-deep", "深邃", LiquidGlassTuning::DEEP),
     ] {
         let active = tuning == profile;
-        presets = presets.child(
-            el().key(key)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .focus_ring(1.5, 1., accent)
-                .px(9.)
-                .h(chip_h)
-                .center()
-                .radius(chip_r)
-                .continuous_corners()
-                .cursor(Cursor::Pointer)
-                .fill(if active {
-                    accent
+        let mut chip = el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .focus_ring(1.5, 1., accent)
+            .px(10.)
+            .h(chip_h)
+            .center()
+            .radius(chip_r)
+            .continuous_corners()
+            .cursor(Cursor::Pointer)
+            .press_scale(0.96)
+            .on_press(move |s: &mut Player, tx: &mut Tx| {
+                let next = Settings {
+                    glass_tuning: profile,
+                    ..s.settings
+                };
+                s.apply_settings(next, tx);
+                tx.animated();
+            })
+            .child(
+                styled_text(label, theme.ty_caption()).color(if active {
+                    if theme.light { theme.fg } else { white() }
                 } else {
-                    theme.fg.alpha(if theme.light { 0.065 } else { 0.085 })
-                })
-                .hover(if active {
-                    accent.mix(white(), 0.14)
+                    theme.fg.alpha(0.68)
+                }),
+            );
+        if active {
+            chip = chip
+                .fill(if theme.light {
+                    Color::srgb(0xffffff).alpha(0.94)
                 } else {
-                    theme.fg.alpha(0.13)
+                    white().alpha(0.17)
                 })
-                .press_scale(0.96)
-                .on_press(move |s: &mut Player, tx: &mut Tx| {
-                    let next = Settings {
-                        glass_tuning: profile,
-                        ..s.settings
-                    };
-                    s.apply_settings(next, tx);
-                    tx.animated();
-                })
-                .child(
-                    styled_text(label, theme.ty_caption()).color(if active {
-                        chip_fg_active
+                .border(
+                    tokens::HAIRLINE,
+                    if theme.light {
+                        theme.fg.alpha(0.06)
                     } else {
-                        theme.fg.alpha(0.84)
-                    }),
-                ),
-        );
+                        white().alpha(0.20)
+                    },
+                )
+                .shadow(
+                    1.5,
+                    6.,
+                    Color::BLACK.alpha(if theme.light { 0.09 } else { 0.26 }),
+                );
+        } else {
+            chip = chip.hover(theme.fg.alpha(if theme.light { 0.05 } else { 0.08 }));
+        }
+        presets = presets.child(chip);
     }
 
     let toggle_label = if expanded { "自定义 ▴" } else { "自定义 ▾" };
-    let toggle_btn = el()
+    let mut toggle_btn = el()
         .key("glass-tuning-toggle")
         .role("button")
         .label("展开或收起液态玻璃自定义调参")
         .focusable(true)
         .focus_ring(1.5, 1., accent)
-        .px(9.)
+        .px(10.)
         .h(chip_h)
         .center()
         .radius(chip_r)
         .continuous_corners()
         .cursor(Cursor::Pointer)
-        .fill(if is_custom {
-            accent
-        } else if expanded {
-            accent.alpha(if theme.light { 0.14 } else { 0.22 })
-        } else {
-            theme.fg.alpha(if theme.light { 0.065 } else { 0.085 })
-        })
-        .hover(if is_custom {
-            accent.mix(white(), 0.14)
-        } else {
-            theme.fg.alpha(0.13)
-        })
         .press_scale(0.96)
         .on_press(|s: &mut Player, tx: &mut Tx| {
             if s.settings_ui.toggle_glass_tuning() {
@@ -1453,14 +1479,35 @@ pub(super) fn glass_tuning_section(s: &Player, theme: Theme, width: f32) -> El {
             tx.animated();
         })
         .child(styled_text(toggle_label, theme.ty_caption()).color(if is_custom {
-            chip_fg_active
+            if theme.light { theme.fg } else { white() }
         } else if expanded {
             accent
         } else {
-            theme.fg.alpha(0.84)
+            theme.fg.alpha(0.72)
         }));
+    if is_custom {
+        toggle_btn = toggle_btn
+            .fill(if theme.light {
+                Color::srgb(0xffffff).alpha(0.94)
+            } else {
+                white().alpha(0.17)
+            })
+            .border(
+                tokens::HAIRLINE,
+                if theme.light {
+                    theme.fg.alpha(0.06)
+                } else {
+                    white().alpha(0.20)
+                },
+            );
+    } else if expanded {
+        toggle_btn = toggle_btn.fill(accent.alpha(if theme.light { 0.12 } else { 0.18 }));
+    } else {
+        toggle_btn = toggle_btn.hover(theme.fg.alpha(if theme.light { 0.05 } else { 0.08 }));
+    }
+    presets = presets.child(toggle_btn);
 
-    let mut header_controls = row().gap(5.).center_y().child(presets).child(toggle_btn);
+    let mut header_controls = row().gap(5.).center_y().child(presets);
     if !tuning.is_default() {
         header_controls = header_controls.child(
             el().key("glass-tuning-reset")
@@ -1495,13 +1542,13 @@ pub(super) fn glass_tuning_section(s: &Player, theme: Theme, width: f32) -> El {
             .min_h(chip_h + 2.)
             .center_y()
             .justify_between()
-            .child(styled_text("液态玻璃调参", theme.ty_sub()).color(theme.fg.alpha(0.60)))
+            .child(styled_text("玻璃质感", theme.ty_sub()).color(theme.fg.alpha(0.60)))
             .child(header_controls)
     } else {
         col()
             .w(inner_w)
             .gap(6.)
-            .child(styled_text("液态玻璃调参", theme.ty_sub()).color(theme.fg.alpha(0.60)))
+            .child(styled_text("玻璃质感", theme.ty_sub()).color(theme.fg.alpha(0.60)))
             .child(header_controls)
     };
 
@@ -1511,7 +1558,6 @@ pub(super) fn glass_tuning_section(s: &Player, theme: Theme, width: f32) -> El {
         .px(16.)
         .py(9.)
         .gap(if expanded { 7. } else { 0. })
-        .border_sides([1., 0., 0., 0.], row_divider(theme))
         .child(header);
 
     if !expanded {
@@ -1672,9 +1718,9 @@ pub(super) fn about_info_card(width: f32, rows: &[(&str, String)], theme: Theme)
         .round()
         .min((width * 0.36).max(96.));
     let val_w = (width - 32. - label_w - 14.).max(96.);
-    let mut card = setting_card(width, theme);
+    let mut card = setting_group(width);
     for (idx, (name, value)) in rows.iter().enumerate() {
-        let mut r = row()
+        let r = row()
             .w(width)
             .min_h(row_h)
             .px(16.)
@@ -1689,13 +1735,13 @@ pub(super) fn about_info_card(width: f32, rows: &[(&str, String)], theme: Theme)
             )
             .child(
                 styled_text(value.clone(), theme.ty_sub().features("'tnum' 1"))
-                    .color(theme.fg.alpha(0.62))
+                    .color(theme.fg.alpha(0.58))
                     .max_w(val_w)
                     .align(Align::End)
                     .truncate_middle(),
             );
         if idx > 0 {
-            r = r.border_sides([1., 0., 0., 0.], row_divider(theme));
+            card = card.child(hairline(width, theme));
         }
         card = card.child(r);
     }
@@ -1706,9 +1752,9 @@ pub(super) fn shortcut_card(width: f32, items: &[(&str, String)], theme: Theme) 
     let ls = theme.layout_scale();
     let row_h = (40. * ls).round();
     let key_h = (24. * ls).round();
-    let mut card = setting_card(width, theme);
+    let mut card = setting_group(width);
     for (idx, (name, key)) in items.iter().enumerate() {
-        let mut r = row()
+        let r = row()
             .w(width)
             .h(row_h)
             .px(16.)
@@ -1720,17 +1766,20 @@ pub(super) fn shortcut_card(width: f32, items: &[(&str, String)], theme: Theme) 
                     .h(key_h)
                     .min_w(32.)
                     .center()
-                    .radius(7.)
+                    .radius(tokens::RADIUS_XS)
                     .continuous_corners()
-                    .border(1., theme.fg.alpha(if theme.light { 0.13 } else { 0.14 }))
-                    .fill(theme.fg.alpha(if theme.light { 0.05 } else { 0.075 }))
+                    .border(
+                        tokens::HAIRLINE,
+                        theme.fg.alpha(if theme.light { 0.11 } else { 0.14 }),
+                    )
+                    .fill(theme.fg.alpha(if theme.light { 0.045 } else { 0.075 }))
                     .child(
                         styled_text(key.clone(), theme.ty_caption_num())
-                            .color(theme.fg.alpha(0.88)),
+                            .color(theme.fg.alpha(0.86)),
                     ),
             );
         if idx > 0 {
-            r = r.border_sides([1., 0., 0., 0.], row_divider(theme));
+            card = card.child(hairline(width, theme));
         }
         card = card.child(r);
     }

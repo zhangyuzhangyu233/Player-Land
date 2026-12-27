@@ -1480,10 +1480,16 @@ impl EffectCompositor for LiquidGlassCompositor {
                             shorter_px * 0.5
                         };
 
-                        // WWDC25 Session 219 Scale-Based Optical Thickness.
+                        // macOS 26 Tahoe Liquid Glass optical thickness:
+                        // Uniform optical micro-blur across the entire glass body (zero inner
+                        // frosted plate seam) + smooth superellipse bevel refraction.
                         let thickness = ((shorter_pt - 36.0) / 140.0).clamp(0.0, 1.0);
                         let depth_px = if variant == 5 {
                             (shorter_px * 0.5).max(2.0)
+                        } else if variant == 1 || variant == 2 || variant == 6 {
+                            (0.26 * shorter_px)
+                                .min((16.0 + 6.0 * thickness) * scale)
+                                .max(2.0)
                         } else {
                             (0.30 * shorter_px)
                                 .min((28.0 + 12.0 * thickness) * scale)
@@ -1493,43 +1499,43 @@ impl EffectCompositor for LiquidGlassCompositor {
                         let (bend_px, split, soft_mip, sat, gain, rim_shine, tint, siri_amt) =
                             match variant {
                                 0 => (
-                                    depth_px * 0.94,
+                                    depth_px * 1.04,
                                     0.15,
-                                    1.05 + 0.25 * thickness,
-                                    1.52,
-                                    1.03,
-                                    0.34,
-                                    [0.055, 0.065, 0.095, 0.28],
+                                    0.65 + 0.18 * thickness,
+                                    1.46,
+                                    1.04,
+                                    0.38,
+                                    [0.036, 0.044, 0.062, 0.16],
                                     0.0,
                                 ),
                                 2 => (
-                                    depth_px * 0.84,
-                                    0.13,
-                                    3.25 + 0.45 * thickness,
-                                    1.58,
-                                    1.01,
-                                    0.30,
-                                    [0.065, 0.075, 0.105, 0.62],
+                                    depth_px * 0.88,
+                                    0.14,
+                                    2.35 + 0.35 * thickness,
+                                    1.20,
+                                    1.02,
+                                    0.40,
+                                    [0.020, 0.026, 0.038, 0.44],
                                     0.0,
                                 ),
                                 3 => (
-                                    depth_px * 0.90,
-                                    0.15,
-                                    1.85 + 0.35 * thickness,
-                                    1.56,
-                                    1.04,
-                                    0.33,
-                                    [0.065, 0.075, 0.105, 0.40],
+                                    depth_px * 1.12,
+                                    0.17,
+                                    1.35 + 0.15 * thickness,
+                                    1.26,
+                                    1.02,
+                                    0.42,
+                                    [0.018, 0.020, 0.028, 0.22],
                                     if music > 0.5 { 1.0 } else { 0.0 },
                                 ),
                                 4 => (
-                                    depth_px * 0.92,
-                                    0.16,
-                                    2.15 + 0.55 * thickness,
-                                    1.52,
+                                    depth_px * 1.18,
+                                    0.18,
+                                    1.60 + 0.15 * thickness,
+                                    1.22,
                                     1.02,
-                                    0.34,
-                                    [0.060, 0.070, 0.100, 0.46],
+                                    0.44,
+                                    [0.014, 0.016, 0.022, 0.18],
                                     if music > 0.5 { 1.0 } else { 0.0 },
                                 ),
                                 5 => (
@@ -1543,23 +1549,23 @@ impl EffectCompositor for LiquidGlassCompositor {
                                     0.0,
                                 ),
                                 6 => (
-                                    depth_px * 0.96,
-                                    0.16,
-                                    2.35 + 0.35 * thickness,
-                                    1.66,
-                                    1.04,
-                                    0.40,
-                                    [0.068, 0.078, 0.110, 0.44],
+                                    depth_px * 0.88,
+                                    0.14,
+                                    1.65 + 0.65 * thickness,
+                                    1.20,
+                                    1.03,
+                                    0.42,
+                                    [0.020, 0.026, 0.038, 0.30],
                                     0.0,
                                 ),
                                 _ => (
-                                    depth_px * 0.90,
-                                    0.15,
-                                    1.75 + 0.35 * thickness,
-                                    1.56,
-                                    1.04,
-                                    0.33,
-                                    [0.065, 0.075, 0.105, 0.38],
+                                    depth_px * 0.86,
+                                    0.14,
+                                    1.45 + 0.25 * thickness,
+                                    1.24,
+                                    1.03,
+                                    0.38,
+                                    [0.024, 0.030, 0.044, 0.24],
                                     0.0,
                                 ),
                             };
@@ -1981,4 +1987,5 @@ mod tests {
         let none = compute_neighbor_coupling(1, dock, &nested_only, 1.0);
         assert_eq!(none[2], 0.0);
     }
+
 }

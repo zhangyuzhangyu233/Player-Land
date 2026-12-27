@@ -19,6 +19,8 @@ pub struct Playlist {
     pub folders: Vec<PathBuf>,
     /// Explicit media items: individual local video/audio files or stream URLs.
     pub files: Vec<PathBuf>,
+    /// Items explicitly removed by the user from linked folders inside this playlist.
+    pub excluded: Vec<PathBuf>,
 }
 
 impl Playlist {
@@ -394,6 +396,9 @@ pub(crate) fn scan_playlist(playlist: &Playlist) -> Vec<PlaylistMedia> {
     let mut scanned = Vec::new();
     for dir in &playlist.folders {
         for item in scan_folder(dir) {
+            if playlist.excluded.iter().any(|ex| same_path(ex, &item.path)) {
+                continue;
+            }
             if !out.iter().any(|m| same_path(&m.path, &item.path))
                 && !scanned
                     .iter()
@@ -473,6 +478,7 @@ impl Library {
                                 name,
                                 folders: Vec::new(),
                                 files: Vec::new(),
+                                excluded: Vec::new(),
                             });
                         }
                     }
@@ -500,6 +506,17 @@ impl Library {
                         }
                     }
                 }
+                Some("PX") => {
+                    if let Some(raw) = parts.next()
+                        && !raw.is_empty()
+                        && let Some(pl) = lib.playlists.last_mut()
+                    {
+                        let p = PathBuf::from(raw);
+                        if !pl.excluded.iter().any(|f| same_path(f, &p)) {
+                            pl.excluded.push(p);
+                        }
+                    }
+                }
                 // Backward compatibility: migrate legacy linked folders into playlists.
                 Some("F") => {
                     if let Some(raw) = parts.next()
@@ -515,6 +532,7 @@ impl Library {
                                 name: file_label(&p),
                                 folders: vec![p],
                                 files: Vec::new(),
+                                excluded: Vec::new(),
                             });
                         }
                     }
@@ -564,6 +582,12 @@ impl Library {
                 let raw = file.to_string_lossy();
                 if !raw.contains(['\t', '\r', '\n']) {
                     out.push_str(&format!("PF\t{raw}\n"));
+                }
+            }
+            for ex in &pl.excluded {
+                let raw = ex.to_string_lossy();
+                if !raw.contains(['\t', '\r', '\n']) {
+                    out.push_str(&format!("PX\t{raw}\n"));
                 }
             }
         }
@@ -660,6 +684,7 @@ impl Library {
             name: clean,
             folders,
             files,
+            excluded: Vec::new(),
         });
         let idx = self.playlists.len() - 1;
         self.select_source(HomeSource::Playlist(idx));
@@ -695,8 +720,31 @@ impl Library {
         pl.name = clean;
         pl.folders = folders;
         pl.files = files;
+        pl.excluded
+            .retain(|ex| !pl.files.iter().any(|f| same_path(f, ex)));
         self.select_source(HomeSource::Playlist(idx));
         self.save();
+    }
+
+    /// Removes a single media item from playlist `idx`. If it was explicitly added in `files`,
+    /// removes it directly; if it comes from a linked folder, records it in `excluded` so it
+    /// stays removed across rescans and restarts.
+    pub fn remove_from_playlist(&mut self, idx: usize, path: &Path) -> bool {
+        let Some(pl) = self.playlists.get_mut(idx) else {
+            return false;
+        };
+        let before_files = pl.files.len();
+        pl.files.retain(|f| !same_path(f, path));
+        let mut changed = pl.files.len() != before_files;
+        if !pl.folders.is_empty() && !pl.excluded.iter().any(|ex| same_path(ex, path)) {
+            pl.excluded.push(path.to_path_buf());
+            changed = true;
+        }
+        if changed {
+            self.rescan();
+            self.save();
+        }
+        changed
     }
 
     /// Convenience helper for drag-dropping a directory onto the window.

@@ -7,7 +7,6 @@ pub(super) struct TabMeta {
     pub(super) key: &'static str,
     pub(super) title: &'static str,
     pub(super) summary: &'static str,
-    pub(super) badge_rgb: u32,
     pub(super) glyph: &'static Icon,
 }
 
@@ -17,7 +16,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-appearance",
         title: "外观",
         summary: "主题色彩、界面字号、液态玻璃材质与动效",
-        badge_rgb: 0x3b82f6,
         glyph: &APPEARANCE,
     },
     TabMeta {
@@ -25,7 +23,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-island",
         title: "播放岛",
         summary: "控制栏显隐、音量胶囊与悬浮播放",
-        badge_rgb: 0x7c5cff,
         glyph: &MARK,
     },
     TabMeta {
@@ -33,7 +30,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-playback",
         title: "播放",
         summary: "播放顺序、快进步长、均衡器与歌词",
-        badge_rgb: 0xf43f5e,
         glyph: &FILM,
     },
     TabMeta {
@@ -41,7 +37,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-library",
         title: "媒体库",
         summary: "播放列表、播放历史与默认配置",
-        badge_rgb: 0x10b981,
         glyph: &FOLDER,
     },
     TabMeta {
@@ -49,7 +44,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-experimental",
         title: "实验性",
         summary: "前沿功能与交互实验室，可按需开启或关闭",
-        badge_rgb: 0x8b5cf6,
         glyph: &FLASK,
     },
     TabMeta {
@@ -57,7 +51,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-help",
         title: "帮助",
         summary: "键盘快捷键与播放交互说明",
-        badge_rgb: 0x14b8a6,
         glyph: &KEYBOARD,
     },
     TabMeta {
@@ -65,7 +58,6 @@ pub(super) const TABS: [TabMeta; 7] = [
         key: "tab-about",
         title: "关于",
         summary: "版本信息、应用内更新与开源鸣谢",
-        badge_rgb: 0x64748b,
         glyph: &INFO,
     },
 ];

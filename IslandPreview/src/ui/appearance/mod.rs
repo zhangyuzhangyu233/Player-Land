@@ -1,11 +1,5 @@
-//! Unified floating Apple macOS 26 Tahoe Liquid Glass Settings modal dialog.
-//!
-//! Follows Apple's official "Adopting Liquid Glass" & macOS 26 HIG architecture:
-//! - Outer floating `ModalSheet` Liquid Glass shell refracting the live Home screen or video/music stage;
-//! - Inset floating Liquid Glass navigation sidebar (`NavigationSplitView` functional layer) with
-//!   capsule search field and semantic icon badges;
-//! - Clean scrollable grouped content canvas with `.scroll_edge_fade(...)`, `.scroll_margin(...)`,
-//!   interactive Apple overlay scrollbar, and Liquid Glass dropdown popovers.
+//! In-window settings sheet. The full layout keeps navigation on the glass and
+//! places the scrollable form on one quiet surface. Small windows use a tab strip.
 
 mod catalog;
 mod controls;
@@ -595,17 +589,16 @@ pub(in crate::ui) fn inline_setting_control(
 
 use super::*;
 use catalog::INDEX;
-use rune::{Drag, MotionBlur, MotionIntent, Phase, Shadow, text_input};
+use rune::{Drag, MotionBlur, MotionIntent, Phase, text_input};
 
 fn search_box(s: &Player, width: f32, theme: Theme) -> El {
     let has_text = !s.settings_ui.search.text.is_empty();
-    let box_h = (34. * theme.layout_scale()).round();
-    let box_r = box_h * 0.5;
+    let box_h = (32. * theme.layout_scale()).round();
+    let box_r = tokens::RADIUS_SM;
     let input_w = (width - 34. - if has_text { 32. } else { 8. }).max(44.);
     let mut box_row = row()
         .key("settings-search-box")
-        .focus_ring_for("settings-search", 1.5, 0., theme.highlight())
-        .focus_ring_always()
+        .focus_ring_for("settings-search", 1.25, 0., theme.highlight().alpha(0.70))
         .on_background_press(|_: &mut Player, tx: &mut Tx| {
             tx.focus_when_shown("settings-search", false)
         })
@@ -617,11 +610,14 @@ fn search_box(s: &Player, width: f32, theme: Theme) -> El {
         .radius(box_r)
         .continuous_corners()
         .fill(if theme.light {
-            theme.fg.alpha(0.055)
+            theme.fg.alpha(0.05)
         } else {
-            white().alpha(0.085)
+            Color::BLACK.alpha(0.28)
         })
-        .border(1., theme.fg.alpha(if theme.light { 0.085 } else { 0.11 }))
+        .border(
+            tokens::HAIRLINE,
+            theme.fg.alpha(if theme.light { 0.08 } else { 0.10 }),
+        )
         .child(icon(&SEARCH, 14.).color(theme.fg.alpha(0.48)))
         .child(
             text_input(&s.settings_ui.search, theme.ty_sub())
@@ -632,7 +628,7 @@ fn search_box(s: &Player, width: f32, theme: Theme) -> El {
                 .size(input_w, (box_h - 8.).max(22.))
                 .align_y(Align::Center)
                 .color(theme.fg)
-                .placeholder("搜索设置", theme.fg.alpha(0.52))
+                .placeholder("搜索设置", theme.fg.alpha(0.66))
                 .caret(theme.highlight(), theme.highlight().alpha(0.24))
                 .on_edit(|s: &mut Player| &mut s.settings_ui.search)
                 .on_input_change(|s: &mut Player, tx: &mut Tx| {
@@ -668,57 +664,24 @@ fn search_box(s: &Player, width: f32, theme: Theme) -> El {
 }
 
 fn close_orb(theme: Theme) -> El {
+    let d = 32.;
     button(
         "dismiss-settings",
         "关闭设置  Esc",
-        icon(&CLOSE, 13.).color(theme.fg.alpha(0.84)),
+        icon(&CLOSE, 14.).color(theme.fg.alpha(0.78)),
         |s, tx| s.appearance(false, tx),
     )
-    .size(32., 32.)
-    .radius(16.)
-    .fill(if theme.light {
-        Color::srgb(0xffffff).alpha(0.70)
-    } else {
-        white().alpha(0.09)
-    })
-    .border(1., theme.fg.alpha(if theme.light { 0.10 } else { 0.14 }))
-    .box_shadow(Shadow {
-        x: 0.,
-        y: 1.,
-        blur: 0.,
-        spread: 0.,
-        color: white().alpha(if theme.light { 0.85 } else { 0.14 }),
-        inset: true,
-    })
-    .hover(theme.fg.alpha(if theme.light { 0.08 } else { 0.15 }))
+    .size(d, d)
+    .radius(d * 0.5)
+    .hover(theme.fg.alpha(if theme.light { 0.10 } else { 0.15 }))
     .press(theme.fg.alpha(0.20))
     .press_scale(0.92)
     .focus_ring(1.5, 1., theme.highlight())
 }
 
-fn sidebar_icon_badge(
-    glyph: &'static rune::Icon,
-    badge_rgb: u32,
-    selected: bool,
-    theme: Theme,
-) -> El {
-    let tint = palette::legible(Color::srgb(badge_rgb), theme.light);
-    let bg = if selected {
-        theme.highlight()
-    } else {
-        tint.alpha(if theme.light { 0.14 } else { 0.22 })
-    };
-    let fg = if selected {
-        if theme.light { white() } else { ink() }
-    } else {
-        tint
-    };
-    el().size(24., 24.)
-        .radius(7.)
-        .continuous_corners()
-        .center()
-        .fill(bg)
-        .child(icon(glyph, 13.5).color(fg))
+fn sidebar_icon(glyph: &'static rune::Icon, selected: bool, theme: Theme) -> El {
+    let tint = if selected { theme.highlight() } else { theme.fg.alpha(0.74) };
+    el().size(24., 24.).center().child(icon(glyph, 17.).color(tint))
 }
 
 fn sidebar_search_hits(
@@ -830,7 +793,7 @@ fn sidebar_search_hits(
                         .size(inner_w - 16., hit_h)
                         .center_y()
                         .gap(9.)
-                        .child(sidebar_icon_badge(meta.glyph, meta.badge_rgb, selected, theme))
+                        .child(sidebar_icon(meta.glyph, selected, theme))
                         .child(
                             col()
                                 .w(text_w)
@@ -860,7 +823,7 @@ fn sidebar_search_hits(
 fn sidebar_nav(s: &Player, active_idx: usize, inner_w: f32, list_h: f32, theme: Theme) -> El {
     let tabs = catalog::visible_tabs(s.settings.experimental_mode);
     let ls = theme.layout_scale();
-    let item_h = (36. * ls).round();
+    let item_h = (tokens::CTRL_MD * ls).round();
     const ITEM_GAP: f32 = 4.;
     let nav_h = tabs.len() as f32 * item_h + tabs.len().saturating_sub(1) as f32 * ITEM_GAP;
     let active_y = active_idx as f32 * (item_h + ITEM_GAP);
@@ -872,6 +835,7 @@ fn sidebar_nav(s: &Player, active_idx: usize, inner_w: f32, list_h: f32, theme: 
                 s.hover.leave_group(HoverGroup::SettingsNav, tx);
             }
         });
+    let item_r = tokens::RADIUS_SM;
     if let Some(h_idx) = s.hover.index(HoverGroup::SettingsNav)
         && h_idx < tabs.len()
         && h_idx != active_idx
@@ -879,8 +843,8 @@ fn sidebar_nav(s: &Player, active_idx: usize, inner_w: f32, list_h: f32, theme: 
         nav_list = nav_list.child(sliding_plate(
             "settings-nav-hover",
             [0., h_idx as f32 * (item_h + ITEM_GAP), inner_w, item_h],
-            10.,
-            theme.fg.alpha(if theme.light { 0.052 } else { 0.07 }),
+            item_r,
+            theme.fg.alpha(if theme.light { 0.045 } else { 0.065 }),
             theme,
         ));
     }
@@ -888,19 +852,9 @@ fn sidebar_nav(s: &Player, active_idx: usize, inner_w: f32, list_h: f32, theme: 
         .key("settings-nav-active")
         .absolute(0., active_y)
         .size(inner_w, item_h)
-        .radius(10.)
+        .radius(item_r)
         .continuous_corners()
-        .fill(
-            theme
-                .highlight()
-                .alpha(if theme.light { 0.13 } else { 0.18 }),
-        )
-        .border(
-            1.,
-            theme
-                .highlight()
-                .alpha(if theme.light { 0.22 } else { 0.26 }),
-        );
+        .fill(theme.highlight().alpha(if theme.light { 0.11 } else { 0.16 }));
     if theme.motion {
         active_bg = active_bg
             .lead(Spring::new(0.21, 0.24), Spring::new(0.41, 0.14))
@@ -929,17 +883,22 @@ fn sidebar_nav(s: &Player, active_idx: usize, inner_w: f32, list_h: f32, theme: 
             .size(inner_w - 16., item_h)
             .center_y()
             .gap(10.)
-            .child(sidebar_icon_badge(meta.glyph, meta.badge_rgb, selected, theme))
-            .child(styled_text(meta.title, theme.ty_body()).color(fg));
+            .child(sidebar_icon(meta.glyph, selected, theme))
+            .child(styled_text(meta.title, if selected {
+                TextStyle::new(theme.font_px(14.), 600.).lh(theme.line_px(20.))
+            } else {
+                theme.ty_body()
+            }).color(fg));
         items_col = items_col.child(
             el().key(meta.key)
                 .role("button")
                 .label(meta.title)
+                .help(meta.summary)
                 .focusable(true)
                 .focus_ring(1.5, 1., theme.highlight())
                 .size(inner_w, item_h)
                 .px(8.)
-                .radius(10.)
+                .radius(item_r)
                 .cursor(Cursor::Pointer)
                 .press_scale(0.985)
                 .on_hover_change(move |s: &mut Player, over, tx| {
@@ -962,8 +921,8 @@ fn sidebar_nav(s: &Player, active_idx: usize, inner_w: f32, list_h: f32, theme: 
         .child(col().w(inner_w).pb(8.).child(nav_list.child(items_col)))
 }
 
-/// Floating Apple macOS 26 Tahoe sidebar pane (distinct elevated functional navigation layer).
-fn floating_sidebar(
+// Navigation lives directly on the sheet. Only the active row carries colour.
+fn settings_sidebar(
     s: &Player,
     active_idx: usize,
     matched_indices: &[usize],
@@ -972,20 +931,19 @@ fn floating_sidebar(
     rail_h: f32,
     theme: Theme,
 ) -> El {
-    let pad = 12.0_f32;
+    let pad = tokens::SPACE_2;
     let inner_w = rail_w - pad * 2.;
     let ls = theme.layout_scale();
-    let title_h = (28. * ls.clamp(1.0, 1.12)).round();
-    let search_h = (34. * ls).round();
-    let list_h = (rail_h - pad * 2. - title_h - search_h - 20.).max(40.);
+    let title_h = (tokens::CTRL_MD * ls.clamp(1.0, 1.12)).round();
+    let search_h = (32. * ls).round();
+    let list_h = (rail_h - pad * 2. - title_h - search_h - 24.).max(40.);
 
+    let title_style = TextStyle::new(theme.font_px(18.), 600.).lh(theme.line_px(26.));
     let title_row = row()
         .size(inner_w, title_h)
-        .px(4.)
+        .px(8.)
         .center_y()
-        .gap(8.)
-        .child(icon(&SETTINGS, 17.).color(theme.highlight()))
-        .child(styled_text("设置", theme.ty_heading()).color(theme.fg));
+        .child(styled_text("设置", title_style).color(theme.fg));
 
     let list = if s.settings_ui.is_searching() {
         sidebar_search_hits(s, matched_indices, focused, inner_w, list_h, theme)
@@ -997,36 +955,7 @@ fn floating_sidebar(
         .key("settings-sidebar")
         .size(rail_w, rail_h)
         .padding(pad)
-        .gap(10.)
-        .radius(16.)
-        .continuous_corners()
-        .clip_rounded(16.)
-        .fill(if theme.light {
-            Color::srgb(0xffffff).alpha(if theme.glass { 0.56 } else { 0.78 })
-        } else {
-            white().alpha(if theme.glass { 0.072 } else { 0.055 })
-        })
-        .border(
-            1.,
-            if theme.light {
-                Color::srgb(0xffffff).alpha(if theme.glass { 0.78 } else { 0.14 })
-            } else {
-                white().alpha(if theme.glass { 0.12 } else { 0.09 })
-            },
-        )
-        .box_shadow(Shadow {
-            x: 0.,
-            y: 1.,
-            blur: 0.,
-            spread: 0.,
-            color: white().alpha(if theme.light { 0.85 } else { 0.11 }),
-            inset: true,
-        })
-        .shadow(
-            4.,
-            16.,
-            Color::BLACK.alpha(if theme.light { 0.06 } else { 0.24 }),
-        )
+        .gap(tokens::SPACE_3)
         .child(title_row)
         .child(search_box(s, inner_w, theme))
         .child(list)
@@ -1050,14 +979,15 @@ fn compact_tab_strip(
     let pill_r = tab_h * 0.5;
     let active_x = pad + active_idx as f32 * (tab_w + gap);
 
+    let tab_style = theme.ty_sub_strong();
+    let icons_only = tabs.iter().any(|tab| rune::text::advance(tab.title, tab_style) + 6. > tab_w);
     let mut active_pill = el()
         .key("compact-tab-active")
         .absolute(active_x, pad)
         .size(tab_w, tab_h)
         .radius(pill_r)
         .continuous_corners()
-        .fill(theme.highlight())
-        .shadow(2., 8., theme.highlight().alpha(0.26));
+        .fill(theme.highlight().alpha(if theme.light { 0.12 } else { 0.19 }));
     if theme.motion {
         active_pill = active_pill
             .lead(Spring::new(0.20, 0.26), Spring::new(0.39, 0.14))
@@ -1073,10 +1003,17 @@ fn compact_tab_strip(
     let mut labels = row().size(content_w, strip_h).px(pad).gap(gap).center_y();
     for (idx, meta) in tabs.into_iter().enumerate() {
         let selected = idx == active_idx;
+        let tint = if selected { theme.highlight() } else { theme.fg.alpha(0.78) };
+        let label = if icons_only {
+            icon(meta.glyph, 16.).color(tint)
+        } else {
+            styled_text(meta.title, tab_style).color(tint)
+        };
         labels = labels.child(
             el().key(meta.key)
                 .role("button")
                 .label(meta.title)
+                .help(meta.summary)
                 .focusable(true)
                 .focus_ring(1.5, 1., theme.highlight())
                 .size(tab_w, tab_h)
@@ -1090,18 +1027,13 @@ fn compact_tab_strip(
                     s.hover.clear();
                     tx.animated();
                 })
-                .child(styled_text(meta.title, theme.ty_sub_strong()).color(if selected {
-                    if theme.light { white() } else { ink() }
-                } else {
-                    theme.fg.alpha(0.84)
-                })),
+                .child(label),
         );
     }
     let strip = el()
         .size(content_w, strip_h)
         .radius(strip_h * 0.5)
         .continuous_corners()
-        .fill(theme.fg.alpha(if theme.light { 0.06 } else { 0.08 }))
         .child(active_pill)
         .child(labels);
     (strip, strip_h)
@@ -1128,9 +1060,9 @@ fn overlay_scrollbar(
     let thumb = el()
         .key("settings-scrollbar-thumb")
         .absolute(2., thumb_y)
-        .size(4.5, thumb_h)
-        .radius(2.25)
-        .fill(theme.fg.alpha(if theme.light { 0.24 } else { 0.28 }));
+        .size(3., thumb_h)
+        .radius(1.5)
+        .fill(theme.fg.alpha(if theme.high_contrast { 0.52 } else { 0.22 }));
 
     Some(
         el().key("settings-scrollbar")
@@ -1163,6 +1095,7 @@ fn scrollable_content(
     let searching = !query.is_empty();
     let bar_gutter = if wide { 10. } else { 8. };
     let content_w = (pane_w - bar_gutter).max(120.);
+    let pane_r = tokens::concentric(tokens::RADIUS_3XL, tokens::SPACE_2_5);
     let inline = content_w >= 412.;
     let body = if searching {
         sections::page_search(query, matched_indices, focused, s, content_w, inline, theme)
@@ -1217,6 +1150,13 @@ fn scrollable_content(
     if let Some(bar) = overlay_scrollbar(s.settings_ui.scroll, scroll_h, scroll_key, theme) {
         host = host.child(bar.absolute(pane_w - 8., 0.));
     }
+    if !wide {
+        host = host
+            .radius(pane_r)
+            .continuous_corners()
+            .clip_rounded(pane_r)
+            .fill(tokens::settings_content_fill(theme));
+    }
     host
 }
 
@@ -1245,62 +1185,52 @@ fn modal_workspace(
     let wide = width >= 640.;
 
     let layout = if wide {
-        let outer = 12.0_f32;
-        let gap = 16.0_f32;
-        let rail_w = (width * 0.255 * ls.clamp(1.0, 1.10))
+        let outer = tokens::SPACE_2_5;
+        let gap = tokens::SPACE_3;
+        let rail_w = (width * 0.235 * ls.clamp(1.0, 1.10))
             .round()
-            .clamp(192., 228.);
+            .clamp(180., 208.);
         let rail_h = (height - outer * 2.).max(80.);
         let right_x = outer + rail_w + gap;
-        let right_w = (width - right_x - 14.).max(220.);
+        let right_w = (width - right_x - outer).max(220.);
         let top_h = (52. * ls.clamp(1.0, 1.12)).round();
-        let scroll_h = (height - outer - top_h - 8. - outer).max(40.);
+        let scroll_h = (rail_h - top_h - 8.).max(40.);
 
         let cur = catalog::tab_meta(effective_tab);
-        let (title, subtitle) = if let Some(idx) = focused {
-            let entry = &INDEX[idx];
-            (
-                entry.title.to_owned(),
-                format!("已定位至「{}」分组", catalog::tab_meta(entry.tab).title),
-            )
+        let title = if let Some(idx) = focused {
+            INDEX[idx].title.to_owned()
         } else if searching {
-            (
-                "搜索结果".to_owned(),
-                format!("共找到 {} 项相关设置", matched_indices.len()),
-            )
+            format!("搜索结果  ·  {}", matched_indices.len())
         } else {
-            (cur.title.to_owned(), cur.summary.to_owned())
+            cur.title.to_owned()
         };
-
+        let heading = TextStyle::new(theme.font_px(18.), 600.).lh(theme.line_px(26.));
         let right_header = row()
             .key("settings-modal-header")
             .size(right_w, top_h)
-            .pr(4.)
+            .pl(tokens::SPACE_4)
+            .pr(10.)
             .center_y()
             .justify_between()
             .child(
-                col()
-                    .w((right_w - 48.).max(120.))
-                    .gap(1.)
-                    .child(
-                        styled_text(title, theme.ty_heading())
-                            .color(theme.fg)
-                            .max_w((right_w - 48.).max(120.))
-                            .truncate_fade(),
-                    )
-                    .child(
-                        styled_text(subtitle, theme.ty_caption())
-                            .color(theme.fg.alpha(0.54))
-                            .max_w((right_w - 48.).max(120.))
-                            .truncate_fade(),
-                    ),
+                styled_text(title, heading)
+                    .color(theme.fg)
+                    .max_w((right_w - 72.).max(120.))
+                    .truncate_fade(),
             )
             .child(close_orb(theme));
 
+        let pane_r = tokens::concentric(tokens::RADIUS_3XL, outer);
+        // Native macOS Settings split: left navigation floats directly on the outer Liquid Glass,
+        // while the right reading page sits on one single concentric surface (zero nested sub-cards).
         let right_pane = col()
             .absolute(right_x, outer)
             .size(right_w, rail_h)
-            .gap(8.)
+            .radius(pane_r)
+            .continuous_corners()
+            .clip_rounded(pane_r)
+            .fill(tokens::settings_content_fill(theme))
+            .pb(8.)
             .child(right_header)
             .child(scrollable_content(
                 s,
@@ -1316,7 +1246,7 @@ fn modal_workspace(
         el().absolute(0., 0.)
             .size(width, height)
             .child(
-                floating_sidebar(
+                settings_sidebar(
                     s,
                     active_idx,
                     matched_indices,
@@ -1332,7 +1262,7 @@ fn modal_workspace(
         let inset = 12.0_f32;
         let content_w = (width - inset * 2.).max(120.);
         let header_h = (48. * ls.clamp(1.0, 1.12)).round();
-        let search_w = (content_w - 118.).clamp(96., 224.);
+        let search_w = (content_w - 126.).clamp(96., 224.);
         let compact_header = row()
             .key("settings-modal-header")
             .size(content_w, header_h)
@@ -1342,8 +1272,10 @@ fn modal_workspace(
                 row()
                     .center_y()
                     .gap(7.)
-                    .child(icon(&SETTINGS, 16.).color(theme.highlight()))
-                    .child(styled_text("设置", theme.ty_heading()).color(theme.fg)),
+                    .child(styled_text(
+                        if searching { "设置" } else { catalog::tab_meta(effective_tab).title },
+                        theme.ty_heading(),
+                    ).color(theme.fg)),
             )
             .child(
                 row()
@@ -1391,17 +1323,20 @@ fn modal_workspace(
         .child(layout)
 }
 
-/// Renders Player Land's unified floating Apple macOS 26 Tahoe Liquid Glass Settings modal dialog.
 pub(super) fn dialog(host: El, s: &Player, w: f32, h: f32, theme: Theme) -> El {
     let width = (w * 0.86)
-        .clamp(680., 920.)
+        .clamp(680., 840.)
         .min((w - 24.).max(240.))
         .floor();
     let height = (h * 0.88)
         .clamp(380., 620.)
         .min((h - 24.).max(152.))
         .floor();
-    let radius = if width >= 640. { 24. } else { 18. };
+    let radius = if width >= 640. {
+        tokens::RADIUS_3XL
+    } else {
+        tokens::RADIUS_XL
+    };
 
     let query = s.settings_ui.query();
     let matched_indices = if !query.is_empty() {
@@ -1425,9 +1360,9 @@ pub(super) fn dialog(host: El, s: &Player, w: f32, h: f32, theme: Theme) -> El {
         .radius(radius)
         .continuous_corners()
         .shadow(
-            14.,
-            42.,
-            Color::BLACK.alpha(if theme.light { 0.20 } else { 0.48 }),
+            16.,
+            44.,
+            Color::BLACK.alpha(if theme.light { 0.16 } else { 0.38 }),
         )
         .on_press(|s: &mut Player, tx: &mut Tx| {
             if s.settings_ui.close_dropdown() {
@@ -1448,7 +1383,7 @@ pub(super) fn dialog(host: El, s: &Player, w: f32, h: f32, theme: Theme) -> El {
             .fill(theme.base)
             .border(1., theme.fg.alpha(if theme.high_contrast { 0.28 } else { 0.14 }));
     }
-    let panel = zoom_popup(panel.child(inner), 1.045, theme);
+    let panel = zoom_popup(panel.child(inner), 1.025, theme);
     let panel = if theme.motion {
         panel.transition_opacity_motion(
             Curve::tween(0.20, Easing::EASE_OUT),
@@ -1459,11 +1394,11 @@ pub(super) fn dialog(host: El, s: &Player, w: f32, h: f32, theme: Theme) -> El {
     };
 
     let scrim_alpha = if s.media.file.is_some() {
-        0.30
+        0.22
     } else if theme.light {
-        0.12
+        0.07
     } else {
-        0.28
+        0.18
     };
     let scrim = overlay_scrim("settings-scrim", w, h, theme, 0.20, 0.16)
         .fill(Color::BLACK.alpha(scrim_alpha));
@@ -1489,14 +1424,14 @@ pub(super) fn dialog(host: El, s: &Player, w: f32, h: f32, theme: Theme) -> El {
 /// Liquid Glass risk disclosure dialog triggered after 5 taps on the About version badge.
 /// Enforces a 5-second reading countdown before unlocking Experimental features & RC updates.
 fn exp_unlock_consent_modal(s: &Player, w: f32, h: f32, theme: Theme) -> El {
-    let accent = Color::srgb(if theme.light { 0xd97706 } else { 0xfbbf24 });
+    let accent = tokens::semantic_amber(theme.light);
     let ls = theme.layout_scale();
     let rem = s.settings_ui.exp_unlock_remaining_secs(s.now);
     let can_confirm = rem == 0;
     let card_w = (440. * ls.clamp(0.95, 1.08)).round().min((w - 36.).max(280.));
-    let pad = 20.0_f32;
+    let pad = tokens::SPACE_5;
     let inner_w = card_w - pad * 2.;
-    let radius = 20.0_f32;
+    let radius = tokens::RADIUS_2XL;
 
     let notices = [
         (
@@ -1513,24 +1448,27 @@ fn exp_unlock_consent_modal(s: &Player, w: f32, h: f32, theme: Theme) -> El {
         ),
     ];
 
-    let mut notice_list = col().w(inner_w).gap(8.);
+    // Single-layer flat inset tray with 0.5pt indented hairlines (Douasa Spec: zero box-in-box).
+    let mut notice_list = controls::setting_group(inner_w)
+        .radius(tokens::RADIUS_LG)
+        .continuous_corners()
+        .fill(tokens::settings_content_fill(theme));
     for (idx, (head, body)) in notices.into_iter().enumerate() {
+        if idx > 0 {
+            notice_list = notice_list.child(controls::hairline(inner_w, theme));
+        }
         notice_list = notice_list.child(
             col()
                 .key(format!("exp-notice-{idx}"))
                 .w(inner_w)
-                .px(12.)
-                .py(9.)
+                .px(14.)
+                .py(11.)
                 .gap(3.)
-                .radius(11.)
-                .continuous_corners()
-                .fill(theme.fg.alpha(if theme.light { 0.045 } else { 0.065 }))
-                .border(1., theme.fg.alpha(if theme.light { 0.075 } else { 0.09 }))
                 .child(styled_text(head, theme.ty_sub_strong()).color(theme.fg))
                 .child(
                     styled_text(body, theme.ty_caption())
-                        .color(theme.fg.alpha(0.68))
-                        .w((inner_w - 24.).max(120.))
+                        .color(theme.fg.alpha(0.64))
+                        .w((inner_w - 28.).max(120.))
                         .wrap(),
                 ),
         );

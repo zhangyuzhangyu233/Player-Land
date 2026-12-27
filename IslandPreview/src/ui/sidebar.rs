@@ -416,31 +416,20 @@ fn row_thumb(
         (SidebarDensity::Spacious, true) => (38., 38., 10.),
         (SidebarDensity::Spacious, false) => (50., 30., 8.),
     };
-    let art = if audio {
-        s.covers
-            .get(&CoverKey::artwork(path))
-            .or_else(|| s.covers.get(&CoverKey::new(&s.library, path)))
-    } else {
-        s.covers.get(&CoverKey::new(&s.library, path))
-    };
+    let key = CoverKey::new(&s.library, path);
+    let art = s.covers.get(&key);
     let mut box_el = el()
+        .key(format!("sidebar-cover-{}-{:?}-{}", s.covers.revision, key.frame_ms, path.display()))
         .size(tw, th)
         .radius(r)
         .continuous_corners()
         .clip_rounded(r)
         .fill(white().alpha(0.08))
-        .border(
-            1.,
-            if playing {
-                theme.accent.alpha(0.65)
-            } else {
-                white().alpha(0.12)
-            },
-        );
+        .border(tokens::HAIRLINE, white().alpha(0.12));
     if let Some(pixels) = art {
         box_el = box_el.pixels_fit(pixels, SurfaceFit::Fill);
     } else {
-        let glyph = if audio { &MARK } else { &FILM };
+        let glyph = if audio { &MUSIC } else { &FILM };
         let ic_sz = match dens {
             SidebarDensity::Compact => 12.,
             SidebarDensity::Standard => if audio { 14. } else { 13. },
@@ -460,6 +449,9 @@ fn row_thumb(
                         .fill(theme.accent),
                 ),
         );
+    }
+    if !library::is_stream_url(path) {
+        box_el = request_visible_cover(box_el, key);
     }
     (box_el, tw)
 }
@@ -644,7 +636,7 @@ fn source_switcher_dropdown(
         .px(12.)
         .center_y()
         .justify_between()
-        .border_sides([0., 0., 1., 0.], white().alpha(0.08))
+        .border_sides([0., 0., tokens::HAIRLINE, 0.], white().alpha(0.075))
         .child(styled_text("切换播放列表", ct.ty_caption()).color(white().alpha(0.56)));
 
     let add_btn = button(
@@ -668,15 +660,13 @@ fn source_switcher_dropdown(
     let footer = row()
         .size(dd_w, footer_row_h)
         .center()
-        .border_sides([1., 0., 0., 0.], white().alpha(0.08))
+        .border_sides([tokens::HAIRLINE, 0., 0., 0.], white().alpha(0.075))
         .child(add_btn);
 
     let dd_motion = dark_theme
         .motion
         .then_some(Curve::Spring(Spring::new(0.34, 0.10)));
     let dd_r = 16.0_f32;
-    // High-legibility dark frosted popover surface so underlying sidebar list text never bleeds
-    // through or clashes with the dropdown options while preserving Apple frosted glass depth.
     let mut card = el()
         .key("sidebar-source-dropdown")
         .absolute(10., anchor_y)
@@ -684,11 +674,21 @@ fn source_switcher_dropdown(
         .radius(dd_r)
         .continuous_corners()
         .origin(0.5, 0.0)
-        .backdrop_blur(if dark_theme.glass { 26. } else { 0. })
-        .fill(Color::srgb(0x131722).alpha(if dark_theme.glass { 0.93 } else { 0.98 }))
-        .border(1., white().alpha(0.16))
-        .shadow(12., 34., Color::BLACK.alpha(0.56))
+        .shadow(12., 34., Color::BLACK.alpha(0.52))
         .on_press(|_: &mut Player| {});
+    if dark_theme.glass {
+        card = transport::liquid_glass_on(
+            card,
+            dd_r,
+            transport::GlassMode::Regular,
+            dark_theme,
+            None,
+        );
+    } else {
+        card = card
+            .fill(Color::srgb(0x131722))
+            .border(1., white().alpha(0.16));
+    }
 
     card = card.child(
         col()
@@ -866,9 +866,10 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
         .pr(if has_query { 4. } else { 10. })
         .gap(7.)
         .center_y()
-        .radius(search_box_h * 0.5)
-        .fill(white().alpha(0.08))
-        .border(1., white().alpha(0.11))
+        .radius(tokens::RADIUS_SM)
+        .continuous_corners()
+        .fill(Color::BLACK.alpha(0.26))
+        .border(tokens::HAIRLINE, white().alpha(if theme.high_contrast { 0.45 } else { 0.09 }))
         .focus_ring_for("sidebar-search", 1.5, 0., accent)
         .on_background_press(|s: &mut Player, tx: &mut Tx| {
             s.promote_sidebar_pinned(tx);
@@ -970,7 +971,6 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
         .px(pad_x)
         .pb(if dens == SidebarDensity::Compact { 2. } else { 4. })
         .center_y()
-        .border_sides([0., 0., 1., 0.], white().alpha(0.08))
         .child(source_trigger);
 
     // 3. Optional context segmented tabs (`播放列表 | 章节`) when media has chapter markers.
@@ -1203,7 +1203,8 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
                     .gap(row_gap)
                     .center_y()
                     .justify_between()
-                    .radius(if dens == SidebarDensity::Compact { 10. } else { 12. })
+                    .radius(if dens == SidebarDensity::Compact { tokens::RADIUS_SM } else { tokens::RADIUS_MD })
+                    .continuous_corners()
                     .cursor(Cursor::Pointer)
                     .fill(if item.playing {
                         accent.alpha(0.15)
@@ -1212,8 +1213,8 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
                     })
                     .border(
                         1.,
-                        if item.playing {
-                            accent.alpha(0.28)
+                        if item.playing && theme.high_contrast {
+                            accent
                         } else {
                             Color::TRANSPARENT
                         },
@@ -1238,6 +1239,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
                             context_menu::ContextMenuKind::Media {
                                 path: path_for_ctx.clone(),
                                 playlist_idx: pl_idx,
+                                queue_idx: q_idx,
                                 is_recent: is_recent_src,
                             },
                             tx,
@@ -1312,7 +1314,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
         .radius(panel_r)
         .continuous_corners()
         .origin(if compact_overlay { 0.5 } else { 0.0 }, if compact_overlay { 0.0 } else { 0.5 })
-        .shadow(14., 38., Color::BLACK.alpha(0.42))
+        .shadow(12., 32., Color::BLACK.alpha(0.31))
         .on_press(|_: &mut Player| {})
         .on_hover_change(|s: &mut Player, over, tx| {
             s.sidebar.hovered = over;

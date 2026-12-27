@@ -120,54 +120,6 @@ pub(super) fn brand_logo(width: f32) -> El {
         .child(canvas(BRAND_RING.clone()).absolute(0.0, 0.0).size(width, height))
 }
 
-// A few quiet miniatures of the player. No controls or text compete with
-// the actual actions, and they disappear when space is needed by the library.
-fn floating_player(theme: Theme, video: bool, tint: Color) -> El {
-    let (w, h) = if video { (122., 72.) } else { (114., 32.) };
-    let pane = if theme.light {
-        white()
-    } else {
-        Color::srgb(0x424d60)
-    };
-    let track = theme.fg.alpha(if theme.light { 0.075 } else { 0.105 });
-    let line = |x, y, w, c| el().absolute(x, y).size(w, 3.).radius(1.5).fill(c);
-    let card = el()
-        .size(w, h)
-        .radius(if video { 13. } else { 16. })
-        .continuous_corners()
-        .fill(pane.alpha(if theme.light { 0.64 } else { 0.28 }))
-        .border(0.9, white().alpha(if theme.light { 0.8 } else { 0.08 }))
-        .shadow(
-            5.,
-            18.,
-            Color::srgb(0x142b47).alpha(if theme.light { 0.054 } else { 0.16 }),
-        );
-    if video {
-        card.child(
-            el().absolute(47., 16.)
-                .size(28., 28.)
-                .radius(14.)
-                .center()
-                .fill(tint.alpha(0.105))
-                .child(icon(&OPEN_MEDIA, 13.).color(tint.alpha(0.57))),
-        )
-        .child(line(11., 57., 100., track))
-        .child(line(11., 57., 38., tint.alpha(0.45)))
-    } else {
-        card.child(
-            el().absolute(5., 5.)
-                .size(22., 22.)
-                .radius(11.)
-                .center()
-                .fill(tint.alpha(0.24))
-                .child(el().size(6., 6.).radius(3.).fill(pane.alpha(0.86))),
-        )
-        .child(line(35., 11., 55., track))
-        .child(line(35., 18., 34., track))
-        .child(line(51., 0., 32., tint.alpha(0.42)).h(1.5))
-    }
-}
-
 static SHORE_SHADER: LazyLock<ShaderSpec> =
     LazyLock::new(|| ShaderSpec::new(include_str!("shore.wgsl")));
 
@@ -175,7 +127,7 @@ pub(super) fn shore_shader_spec() -> ShaderSpec {
     SHORE_SHADER.clone()
 }
 
-fn home_backdrop(w: f32, h: f32, dragging: bool, welcome: bool, theme: Theme) -> El {
+fn home_backdrop(w: f32, h: f32, dragging: bool, theme: Theme) -> El {
     let paper = if theme.light { 0xf7fbff } else { 0x101927 };
     let tint = if theme.light { 0xd6f2ef } else { 0x12333f };
     let wash = el()
@@ -188,32 +140,10 @@ fn home_backdrop(w: f32, h: f32, dragging: bool, welcome: bool, theme: Theme) ->
             0.,
             0.,
         ]));
-    let mut layer = el()
-        .key("home-backdrop")
+    el().key("home-backdrop")
         .absolute(0., 0.)
         .size(w, h)
-        .child(wash);
-    if welcome && w >= 724. && h >= 410. {
-        let inset = (w * 0.062).min(124.);
-        let y = (h * 0.19).max(84.);
-        layer = layer
-            .child(
-                floating_player(theme, false, Color::srgb(0x21b49b))
-                    .absolute(inset, y)
-                    .rotate(-0.085),
-            )
-            .child(
-                floating_player(theme, true, Color::srgb(0x518fe7))
-                    .absolute(w - inset - 122., y - 4.)
-                    .rotate(0.069),
-            )
-            .child(
-                floating_player(theme, false, Color::srgb(0xf7aa54))
-                    .absolute(w - inset - 142., h * 0.81)
-                    .rotate(-0.061),
-            );
-    }
-    layer
+        .child(wash)
 }
 
 fn home_glass_shell(
@@ -231,9 +161,13 @@ fn home_glass_shell(
         .radius(radius)
         .continuous_corners()
         .shadow(
-            10.,
-            30.,
-            Color::BLACK.alpha(if theme.light { 0.085 } else { 0.34 }),
+            if theme.light { 10. } else { 12. },
+            28.,
+            if theme.light {
+                Color::srgb(0x243b5b).alpha(0.13)
+            } else {
+                Color::BLACK.alpha(0.29)
+            },
         );
     if let Some(curve) = motion {
         shell = shell.frame_motion(curve);
@@ -275,7 +209,7 @@ fn estimated_new_playlist_h(s: &Player, compact: bool, theme: Theme) -> f32 {
     let ls = theme.layout_scale();
     let pad_y = if compact { 14. } else { 18. };
     let gap = if compact { 10. } else { 14. };
-    let header_h = if compact { 28. } else { 42. };
+    let header_h = tokens::CTRL_SM.max(theme.line_px(22.));
     let field_h = (38. * ls).round();
     let seg_h = (34. * ls).round();
     let action_h = (40. * ls).round();
@@ -302,7 +236,7 @@ fn search_results_height(hit_count: usize, compact: bool, theme: Theme, max_h: f
     } else {
         (54. * ls.clamp(0.95, 1.12)).round()
     };
-    let list_pad = 6.0_f32;
+    let list_pad = tokens::SPACE_2;
     let body_content_h = if hit_count == 0 {
         if compact { 72. } else { 104. }
     } else {
@@ -346,21 +280,19 @@ fn omnibox_metrics(
         .floor()
         .clamp(360., 840.)
         .min((w - 20.).max(320.));
-    // Apple Liquid Glass / Spotlight 2D morph: keep the idle search pill slightly
-    // more sculpted and poised on wide viewports, then bloom smoothly outward as it
-    // glides up to unfold results or a drawer.
+    // Keep the empty field within reading distance. Let results use the full width.
     let total_w = if idle_hero && !compact && w >= 620. {
-        (expanded_w - 32.).max(440.)
+        (expanded_w - 44.).clamp(440., 704.)
     } else {
         expanded_w
     };
     let bar_h = if compact {
         (42. * ls.clamp(0.94, 1.08)).round()
     } else {
-        (54. * ls.clamp(0.95, 1.14)).round()
+        (56. * ls.clamp(0.95, 1.14)).round()
     };
     let bar_r = bar_h * 0.5;
-    let dock_pad = if compact { 4. } else { 5. };
+    let dock_pad = if compact { 4. } else { 6. };
     let btn_sz = (bar_h - dock_pad * 2.).max(26.);
     let btn_gap = if compact { 2. } else { 3. };
     let pinned_count = if show_actions {
@@ -384,7 +316,7 @@ fn omnibox_metrics(
     let search_panel_max_h = (avail_h * 0.64).clamp(210., 480.).min(max_panel_h);
 
     let hero_h = if compact { 34. } else { 56. };
-    let hero_gap = if compact { 10. } else { 20. };
+    let hero_gap = if compact { 14. } else { 24. };
     let hero_block_h = hero_h + hero_gap + bar_h;
     let hero_y = (top_pad + (avail_h - hero_block_h).max(0.) * 0.44)
         .max(top_pad)
@@ -459,7 +391,7 @@ fn omnibox_metrics(
 
 fn omni_hero_header(s: &Player, m: &OmniboxMetrics, theme: Theme) -> El {
     let accent = theme.highlight();
-    let logo_w = if m.compact { 54. } else { 84. };
+    let logo_w = if m.compact { 48. } else { 72. };
     let title_style = TextStyle::new(
         theme.font_px(if m.compact { 19. } else { 26. }),
         580.,
@@ -468,21 +400,18 @@ fn omni_hero_header(s: &Player, m: &OmniboxMetrics, theme: Theme) -> El {
 
     let mut header = row()
         .center()
-        .gap(if m.compact { 9. } else { 13. })
+        .gap(if m.compact { 10. } else { 14. })
         .child(brand_logo(logo_w))
         .child(
             styled_text("Player Land", title_style)
                 .color(if s.dragging { accent } else { theme.fg }),
         );
     if s.dragging {
-        header = header.child(
-            el().px(9.)
-                .h(20.)
-                .center()
-                .radius(10.)
-                .fill(accent.alpha(if theme.light { 0.12 } else { 0.18 }))
-                .child(styled_text("松开即可打开播放", theme.ty_caption()).color(accent)),
-        );
+        header = row()
+            .center()
+            .gap(10.)
+            .child(icon(&FOLDER, if m.compact { 20. } else { 26. }).color(accent))
+            .child(styled_text("松开即可播放", title_style).color(accent));
     }
 
     let mut stage = el()
@@ -526,7 +455,7 @@ fn omnibox_row(
     let voice = s.voice_wave
         .for_target(crate::voice::VoiceTarget::HomeSearch)
         .for_motion(theme.motion);
-    let action_icon_sz = if m.compact { 16. } else { 18.5 };
+    let action_icon_sz = if m.compact { 16. } else { 19. };
     let clear_w = if clear { 26.0_f32 } else { 0. };
     let voice_expanded_w = if m.compact { 92.0_f32 } else { 126.0_f32 };
     let voice_pill_h = if m.compact { 30.0_f32 } else { 38.0_f32 };
@@ -541,21 +470,12 @@ fn omnibox_row(
     } else {
         TextStyle::new(theme.font_px(14.5), 430.).lh(theme.line_px(21.))
     };
-    let placeholder = if voice.recording() {
-        "正在聆听，说完自动结束…"
-    } else if voice.transcribing() {
-        "正在识别语音…"
-    } else if m.narrow {
-        "搜索一切：媒体、列表、设置…"
-    } else {
-        "搜索影片、音乐、播放列表、设置或粘贴流媒体链接…"
-    };
     let selected_kind = hits.get(clamped_idx).map(|h| h.kind.clone());
     let hit_count = hits.len();
     let has_dock = show_actions && m.dock_w > 0.;
-    let icon_sz = if m.compact { 15.5 } else { 18. };
-    let pad_l = if m.compact { 13. } else { 18. };
-    let gap = if m.compact { 7. } else { 10. };
+    let icon_sz = if m.compact { 16. } else { 20. };
+    let pad_l = if m.compact { 13. } else { 20. };
+    let gap = if m.compact { 8. } else { 12. };
     let divider_gap = if m.compact { 6. } else { 10. };
     let divider_x = (m.total_w - m.dock_w - divider_gap - 1.).max(120.);
     let search_zone_w = if has_dock { divider_x } else { m.total_w };
@@ -570,6 +490,16 @@ fn omnibox_row(
         + (if show_voice { voice_w + gap } else { 0. });
     let input_w = (search_zone_w - pad_l - icon_sz - gap - pad_r - trailing_w).max(32.);
 
+    let prompt = "搜索影片、音乐和设置，或粘贴播放链接";
+    let placeholder = if voice.recording() {
+        "正在聆听，说完自动结束…"
+    } else if voice.transcribing() {
+        "正在识别语音…"
+    } else if m.narrow || rune::text::advance(prompt, search_font) > input_w {
+        "搜索媒体或设置"
+    } else {
+        prompt
+    };
     let input = text_input(&s.home_search, search_font)
         .key("home-search")
         .opacity(input_opacity)
@@ -585,7 +515,7 @@ fn omnibox_row(
             if voice.visible() {
                 accent.alpha(if theme.light { 0.78 } else { 0.86 })
             } else {
-                theme.fg.alpha(0.45)
+                theme.fg.alpha(if theme.high_contrast { 0.88 } else { 0.64 })
             },
         )
         .caret(accent, accent.alpha(0.24))
@@ -658,7 +588,7 @@ fn omnibox_row(
             icon(&SEARCH, icon_sz).color(if clear || voice.visible() {
                 accent
             } else {
-                theme.fg.alpha(0.58)
+                theme.fg.alpha(0.74)
             }),
         )
         .child(input);
@@ -714,7 +644,12 @@ fn omnibox_row(
         .absolute(0., 0.)
         .size(m.total_w, m.bar_h)
         .radius(m.bar_r)
-        .focus_ring_for("home-search", 1.5, 1., accent)
+        .focus_ring_for(
+            "home-search",
+            if theme.high_contrast { 1.5 } else { 1.0 },
+            1.,
+            accent.alpha(if theme.high_contrast { 1.0 } else { 0.62 }),
+        )
         .on_background_press(|s: &mut Player, tx: &mut Tx| {
             if !s.voice.is_busy() {
                 dismiss_switcher_if_open(s, tx);
@@ -735,20 +670,20 @@ fn omnibox_row(
 
     if has_dock {
         let pinned = s.settings.home_pinned_actions;
-        let div_h = (m.bar_h * 0.42).round();
+        let div_h = (m.bar_h * 0.40).round();
         let mut divider = el()
             .key("home-action-divider")
             .absolute(divider_x, (m.bar_h - div_h) * 0.5)
-            .size(1., div_h)
-            .fill(theme.fg.alpha(if theme.light { 0.11 } else { 0.15 }));
+            .size(tokens::HAIRLINE, div_h)
+            .fill(theme.fg.alpha(if theme.light { 0.10 } else { 0.13 }));
         if let Some(curve) = motion {
             divider = divider.frame_motion(curve);
         }
 
-        let btn_r = m.btn_sz * 0.5;
-        let recent_active = s.home_drawer == Some(HomeDrawer::Recent);
-        let playlist_active = s.home_drawer == Some(HomeDrawer::Playlist);
-        let new_active = s.home_drawer == Some(HomeDrawer::NewPlaylist);
+        let btn_r = tokens::concentric(m.bar_r, m.dock_pad);
+        let recent_active = !clear && s.home_drawer == Some(HomeDrawer::Recent);
+        let playlist_active = !clear && s.home_drawer == Some(HomeDrawer::Playlist);
+        let new_active = !clear && s.home_drawer == Some(HomeDrawer::NewPlaylist);
         let playlist_tip = s
             .library
             .selected_playlist()
@@ -850,9 +785,27 @@ fn omnibox_row(
                 }
             });
             if spec.active {
-                b = b
-                    .fill(accent.alpha(if theme.light { 0.14 } else { 0.22 }))
-                    .border(1., accent.alpha(if theme.light { 0.26 } else { 0.34 }));
+                b = b.fill(accent.alpha(if theme.light { 0.12 } else { 0.18 }));
+                if theme.high_contrast {
+                    b = b.border(1., accent);
+                }
+            }
+            if spec.key == "tab-recent" {
+                b = b.on_secondary_press(|s: &mut Player, p, tx| {
+                    s.open_context_menu(p.x, p.y, context_menu::ContextMenuKind::HomeRecentList, tx);
+                });
+            } else if spec.key == "source-picker" {
+                let pl_idx = s.library.selected_playlist_index();
+                b = b.on_secondary_press(move |s: &mut Player, p, tx| {
+                    s.open_context_menu(
+                        p.x,
+                        p.y,
+                        context_menu::ContextMenuKind::HomePlaylistList {
+                            playlist_idx: pl_idx,
+                        },
+                        tx,
+                    );
+                });
             }
             dock_btns = dock_btns.child(b);
         }
@@ -935,26 +888,39 @@ fn omni_results_panel(
     let ls = theme.layout_scale();
     let pad_x = if m.compact { 10. } else { 14. };
 
-    // Top scope filter pills ("全部" / "媒体" / "播放列表" / "设置" / "指令")
     let scope_bar_h = (36. * ls.clamp(0.95, 1.08)).round();
-    let scope_style = theme.ty_caption();
-    let mut scopes_row = row().key("omni-scopes").gap(6.).center_y();
-    for scope in omni_search::SearchScope::ALL {
+    let scope_style = if m.compact { theme.ty_caption() } else { theme.ty_sub_strong() };
+    let scopes = omni_search::SearchScope::ALL;
+    let labels = scopes.map(|scope| {
         let count = bundle.counts[scope.index()];
-        let selected = s.home_search_scope == scope;
-        let label = if count > 0 {
-            format!("{} {count}", scope.label())
+        if count > 0 {
+            format!("{}  {count}", scope.label())
         } else {
-            scope.label().into()
-        };
-        let pill_w = (rune::text::advance(&label, scope_style).ceil() + 20.).max(48.);
+            scope.label().to_owned()
+        }
+    });
+    // Drop counts as a group before sacrificing any of the five scope buttons.
+    let gap = 4.;
+    let budget = m.total_w - 2. * pad_x - gap * (scopes.len() - 1) as f32;
+    let with_counts = labels.iter().map(|label| rune::text::advance(label, scope_style).ceil()).sum::<f32>();
+    let show_counts = with_counts + 16. * scopes.len() as f32 <= budget;
+    let titles = scopes.map(|scope| {
+        if show_counts { labels[scope.index()].as_str() } else { scope.label() }
+    });
+    let widths = titles.map(|title| rune::text::advance(title, scope_style).ceil());
+    let padding = ((budget - widths.iter().sum::<f32>()) / scopes.len() as f32).clamp(0., 20.);
+    let mut scopes_row = row().key("omni-scopes").gap(gap).center_y();
+    for scope in scopes {
+        let selected = s.home_search_scope == scope;
+        let label = titles[scope.index()];
+        let pill_w = widths[scope.index()] + padding;
         let pill = button(
             scope.key(),
             scope.label(),
             styled_text(label, scope_style).color(if selected {
                 accent
             } else {
-                theme.fg.alpha(if count > 0 { 0.78 } else { 0.42 })
+                theme.fg.alpha(if bundle.counts[scope.index()] > 0 { 0.78 } else { 0.56 })
             }),
             move |s, tx| {
                 s.home_search_scope = scope;
@@ -963,21 +929,14 @@ fn omni_results_panel(
                 tx.animated();
             },
         )
-        .size(pill_w, (24. * ls.clamp(0.95, 1.08)).round())
-        .radius(12.)
+        .size(pill_w, (tokens::CTRL_SM * ls.clamp(0.95, 1.08)).round())
+        .radius(tokens::RADIUS_SM)
+        .continuous_corners()
         .fill(if selected {
-            accent.alpha(if theme.light { 0.14 } else { 0.22 })
+            accent.alpha(if theme.light { 0.11 } else { 0.18 })
         } else {
-            theme.fg.alpha(if theme.light { 0.04 } else { 0.06 })
+            Color::TRANSPARENT
         })
-        .border(
-            1.,
-            if selected {
-                accent.alpha(if theme.light { 0.28 } else { 0.36 })
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .hover(theme.fg.alpha(if theme.light { 0.08 } else { 0.12 }))
         .focus_ring(1.5, 1., accent);
         scopes_row = scopes_row.child(pill);
@@ -994,7 +953,7 @@ fn omni_results_panel(
     } else {
         (54. * ls.clamp(0.95, 1.12)).round()
     };
-    let list_pad = 6.0_f32;
+    let list_pad = tokens::SPACE_2;
     let panel_h = m.stack_h - m.bar_h;
     let body_h = (panel_h - scope_bar_h).max(48.);
 
@@ -1081,7 +1040,7 @@ fn omni_results_panel(
                     // - Interacting with the right-hand switch / pills adjusts the setting live!
                     let left_w = (row_w - ctrl_w - 30.).max(110.);
                     let text_w = (left_w - thumb_w - 18.).max(64.);
-                    let sub_text = format!("{} · 点击打开设置", hit.subtitle);
+                    let sub_text = hit.subtitle.clone();
                     row()
                         .key(format!("omni-row-{idx}"))
                         .size(row_w, row_h)
@@ -1135,14 +1094,8 @@ fn omni_results_panel(
                     let badge_w = (rune::text::advance(hit.badge, badge_style).ceil() + 14.).max(40.);
                     let text_w = (row_w - thumb_w - badge_w - 40.).max(80.);
                     let right = el()
-                        .size(badge_w, 20.)
-                        .radius(10.)
+                        .size(badge_w, tokens::CTRL_XS)
                         .center()
-                        .fill(if selected {
-                            accent.alpha(if theme.light { 0.14 } else { 0.22 })
-                        } else {
-                            theme.fg.alpha(if theme.light { 0.055 } else { 0.085 })
-                        })
                         .child(styled_text(hit.badge, badge_style).color(if selected {
                             accent
                         } else {
@@ -1155,6 +1108,7 @@ fn omni_results_panel(
                         } => Some(context_menu::ContextMenuKind::Media {
                             path: path.clone(),
                             playlist_idx: *playlist_idx,
+                            queue_idx: None,
                             is_recent: playlist_idx.is_none(),
                         }),
                         omni_search::OmniHitKind::Playlist(pl_idx) => {
@@ -1236,10 +1190,12 @@ fn omni_results_panel(
             .key("omni-selected-plate")
             .absolute(0., clamped_idx as f32 * row_h)
             .size(row_w, row_h)
-            .radius(10.)
+            .radius(tokens::concentric(m.bar_r, list_pad))
             .continuous_corners()
-            .fill(accent.alpha(if theme.light { 0.095 } else { 0.14 }))
-            .border(1., accent.alpha(if theme.light { 0.18 } else { 0.24 }));
+            .fill(accent.alpha(if theme.light { 0.095 } else { 0.14 }));
+        if theme.high_contrast {
+            active_plate = active_plate.border(1., accent);
+        }
         if theme.motion {
             active_plate = active_plate.lead(Spring::new(0.18, 0.20), Spring::new(0.32, 0.10));
         }
@@ -1252,7 +1208,7 @@ fn omni_results_panel(
             inner = inner.child(sliding_plate(
                 "omni-hover-plate",
                 [0., h_idx as f32 * row_h, row_w, row_h],
-                10.,
+                tokens::concentric(m.bar_r, list_pad),
                 theme.fg.alpha(if theme.light { 0.055 } else { 0.085 }),
                 theme,
             ));
@@ -1290,7 +1246,7 @@ fn home_drawer_panel(
     let accent = theme.highlight();
     let ls = theme.layout_scale();
     let panel_y = m.bar_y + m.bar_h;
-    let pad_x = if m.compact { 12. } else { 16. };
+    let pad_x = if m.compact { 14. } else { tokens::SPACE_5 };
     let header_h = if m.compact {
         (40. * ls.clamp(0.95, 1.08)).round()
     } else {
@@ -1354,11 +1310,10 @@ fn home_drawer_panel(
         let left = row()
             .gap(8.)
             .center_y()
-            .child(icon(&HISTORY, 16.).color(accent))
-            .child(styled_text("最近播放", theme.ty_body()).color(theme.fg))
+            .child(styled_text("最近播放", theme.ty_heading()).color(theme.fg))
             .child(
-                styled_text(format!("{count} 项"), theme.ty_caption())
-                    .color(theme.fg.alpha(0.54)),
+                styled_text(format!("{count} 项"), theme.ty_sub_num_regular())
+                    .color(theme.fg.alpha(0.62)),
             );
         let mut right = row().gap(6.).center_y();
         if count > 0 {
@@ -1400,7 +1355,9 @@ fn home_drawer_panel(
         if theme.motion {
             arrow = arrow.rotate_motion(Curve::ease_in_out(0.18));
         }
-        let switcher = button(
+        let selected_pl_idx = s.library.selected_playlist_index();
+        let switcher_name = pl_name.clone();
+        let mut switcher = button(
             "source-caret",
             "切换播放列表",
             row()
@@ -1429,6 +1386,19 @@ fn home_drawer_panel(
         })
         .hover(theme.fg.alpha(if theme.light { 0.085 } else { 0.13 }))
         .focus_ring(1.5, 1., accent);
+        if let Some(pl_idx) = selected_pl_idx {
+            switcher = switcher.on_secondary_press(move |s: &mut Player, p, tx| {
+                s.open_context_menu(
+                    p.x,
+                    p.y,
+                    context_menu::ContextMenuKind::Playlist {
+                        index: pl_idx,
+                        name: switcher_name.clone(),
+                    },
+                    tx,
+                );
+            });
+        }
 
         let left = row()
             .key("playlist-tab")
@@ -1436,8 +1406,8 @@ fn home_drawer_panel(
             .center_y()
             .child(switcher)
             .child(
-                styled_text(format!("{count} 项"), theme.ty_caption())
-                    .color(theme.fg.alpha(0.54)),
+                styled_text(format!("{count} 项"), theme.ty_sub_num_regular())
+                    .color(theme.fg.alpha(0.62)),
             );
 
         let mut right = row().gap(5.).center_y();
@@ -1545,8 +1515,20 @@ fn home_drawer_panel(
         video_list(s, items, m.total_w, body_h, m.compact, theme)
     };
 
+    let drawer_ctx_kind = if is_recent {
+        context_menu::ContextMenuKind::HomeRecentList
+    } else {
+        context_menu::ContextMenuKind::HomePlaylistList {
+            playlist_idx: s.library.selected_playlist_index(),
+        }
+    };
     BuiltDrawer {
-        card: panel_region("home-drawer-card", m, theme).child(header).child(body),
+        card: panel_region("home-drawer-card", m, theme)
+            .on_secondary_press(move |s: &mut Player, p, tx| {
+                s.open_context_menu(p.x, p.y, drawer_ctx_kind.clone(), tx);
+            })
+            .child(header)
+            .child(body),
         playlist_anchor: (m.bar_x + pad_x, panel_y + header_h + 2., anchor_w),
     }
 }
@@ -1566,16 +1548,12 @@ fn panel_region(key: &'static str, m: &OmniboxMetrics, theme: Theme) -> El {
     if theme.motion {
         panel
             .frame_motion(Curve::Spring(OMNIBOX_EXPAND))
-            .transition(Transition::scale(0.985).combined(Transition::opacity()))
-            .transition_motion(
-                Curve::Spring(OMNIBOX_EXPAND),
-                Curve::tween(0.11, Easing::EASE_OUT),
-            )
+            .transition(Transition::opacity())
             .transition_opacity_motion(
-                Curve::tween(0.15, Easing::ENTER),
-                Curve::linear(0.065),
+                Curve::tween(0.18, Easing::ENTER),
+                Curve::linear(0.075),
             )
-            .enter_delay(0.018)
+            .enter_delay(0.055)
     } else {
         panel.transition(Transition::none()).mount_whole()
     }
@@ -1616,6 +1594,9 @@ fn omnibox_stack(
         .child(omnibox_row(s, m, hits, idx, !in_overlay, motion, theme));
     let mut stack = el()
         .key("home-omni-stack")
+        .radius(m.bar_r)
+        .continuous_corners()
+        .focus_ring_for("home-search", 1.5, 1., theme.highlight().alpha(0.82))
         .transition(Transition::none())
         .absolute(m.bar_x, m.bar_y)
         .size(m.total_w, m.stack_h);
@@ -1671,7 +1652,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> El {
     let backdrop = if s.has_background_playback() {
         s.music_light.home_backdrop(w, h, s.dragging, theme)
     } else {
-        home_backdrop(w, h, s.dragging, m.idle_hero, theme)
+        home_backdrop(w, h, s.dragging, theme)
     };
 
     let mut home = el()
@@ -2416,8 +2397,9 @@ fn cover(
     let thumb_w = if audio { h } else { w };
     let mut thumb = el()
         .size(thumb_w, h)
-        .radius(6.)
-        .clip_rounded(6.)
+        .radius(tokens::RADIUS_XS)
+        .continuous_corners()
+        .clip_rounded(tokens::RADIUS_XS)
         .fill(theme.highlight().alpha(0.09))
         .center();
     if is_stream {
@@ -2457,10 +2439,7 @@ fn cover(
     if is_stream {
         node
     } else {
-        node.on_visible(move |s: &mut Player, visible, tx| {
-            s.covers.visible(&key, visible);
-            tx.request_poll();
-        })
+        request_visible_cover(node, key)
     }
 }
 
@@ -2616,9 +2595,9 @@ fn search_field(
 fn list_metrics(compact: bool, theme: Theme) -> (f32, f32) {
     let ls = theme.layout_scale();
     if compact {
-        (4., (44. * ls.max(1.)).round())
+        (6., (46. * ls.max(1.)).round())
     } else {
-        (6., (64. * ls).round())
+        (tokens::SPACE_2, (62. * ls).round())
     }
 }
 
@@ -2633,7 +2612,8 @@ fn video_list(
     let (pad, row_h) = list_metrics(compact, theme);
     let inner_w = width - pad * 2.;
     let (cover_w, cover_h) = if compact { (56., 32.) } else { (80., 45.) };
-    let gap = if compact { 8. } else { 12. };
+    let gap = if compact { tokens::SPACE_2 } else { tokens::SPACE_3 };
+    let row_radius = if compact { tokens::RADIUS_MD } else { tokens::RADIUS_XL };
     let meta_style = theme.ty_sub_num_regular();
     let accent = theme.highlight();
     let active_file = s.media.file.as_deref();
@@ -2680,7 +2660,8 @@ fn video_list(
                 .px(gap)
                 .gap(gap)
                 .center_y()
-                .radius(9.)
+                .radius(row_radius)
+                .continuous_corners()
                 .cursor(Cursor::Pointer)
                 .hover_group()
                 .press(theme.fg.alpha(0.085))
@@ -2697,6 +2678,7 @@ fn video_list(
                         context_menu::ContextMenuKind::Media {
                             path: path_for_ctx.clone(),
                             playlist_idx: pl_idx_for_ctx,
+                            queue_idx: None,
                             is_recent: is_recent_row,
                         },
                         tx,
@@ -2705,7 +2687,7 @@ fn video_list(
                 .child(art)
                 .child(
                     el().size(title_w, row_h).center_y().child(
-                        styled_text(title, theme.ty_body())
+                        styled_text(title, if current { theme.ty_body_num() } else { theme.ty_body() })
                             .color(if current { accent } else { theme.fg })
                             .max_w(title_w)
                             .truncate_middle(),
@@ -2720,8 +2702,7 @@ fn video_list(
                 );
             if current {
                 entry = entry
-                    .fill(accent.alpha(if theme.light { 0.10 } else { 0.15 }))
-                    .border(1., accent.alpha(0.28))
+                    .fill(accent.alpha(if theme.light { 0.11 } else { 0.17 }))
                     .child(
                         motion_icons::playback_icon(!s.media.playing(), accent, 12., theme)
                             .key("home-now-playing"),
@@ -2744,7 +2725,7 @@ fn video_list(
         inner = inner.child(sliding_plate(
             "home-list-hover",
             [0., idx as f32 * row_h, inner_w, row_h],
-            9.,
+            row_radius,
             theme
                 .highlight()
                 .alpha(if theme.light { 0.065 } else { 0.09 }),
@@ -2888,28 +2869,21 @@ fn playlist_dropdown(
     }
     content = content.child(col().key("source-menu-rows").w_full().children(items));
 
-    let menu_bg = if theme.light {
-        Color::srgb(0xffffff).alpha(if theme.glass { 0.97 } else { 1. })
-    } else {
-        Color::srgb(0x2a2926).alpha(if theme.glass { 0.95 } else { 1. })
-    };
-    let menu = col()
+    let menu_r = tokens::RADIUS_LG;
+    let mut menu = col()
         .key("source-dropdown")
         .role("menu")
         .label("播放列表")
         .on_background_press(|_: &mut Player| {})
         .size(menu_w, menu_h)
         .absolute(anchor_x, anchor_y)
-        .radius(11.)
+        .radius(menu_r)
         .continuous_corners()
         .shadow(
-            8.,
-            22.,
-            Color::BLACK.alpha(if theme.light { 0.10 } else { 0.34 }),
+            10.,
+            28.,
+            Color::BLACK.alpha(if theme.light { 0.12 } else { 0.44 }),
         )
-        .border(1., theme.fg.alpha(0.10))
-        .backdrop_blur(if theme.glass { 22. } else { 0. })
-        .fill(menu_bg)
         .padding(6.)
         .child(
             col()
@@ -2918,6 +2892,23 @@ fn playlist_dropdown(
                 .scroll(ScrollSpec::default())
                 .child(content),
         );
+    if theme.glass {
+        menu = transport::liquid_glass_on(
+            menu,
+            menu_r,
+            transport::GlassMode::AdaptiveRegular,
+            theme,
+            None,
+        );
+    } else {
+        menu = menu
+            .fill(if theme.light {
+                Color::srgb(0xffffff)
+            } else {
+                Color::srgb(0x252830)
+            })
+            .border(1., theme.fg.alpha(0.12));
+    }
 
     if s.playlist_picker {
         zoom_popup(menu.modal_tx(true, close_source_menu), 1.04, theme)
@@ -3094,17 +3085,7 @@ fn playlist_form_parts(
         .w(inner_w)
         .center_y()
         .justify_between()
-        .child(
-            col()
-                .gap(2.)
-                .child(styled_text(heading, theme.ty_heading()).color(theme.fg))
-                .child(if compact {
-                    el()
-                } else {
-                    styled_text("支持混合管理本地文件夹、音视频与网络流媒体", theme.ty_caption())
-                        .color(theme.fg.alpha(0.54))
-                }),
-        )
+        .child(styled_text(heading, theme.ty_heading()).color(theme.fg))
         .child(
             button(
                 "dismiss-playlist-modal",
@@ -3119,7 +3100,7 @@ fn playlist_form_parts(
         );
 
     let field_bg = theme.fg.alpha(if theme.light { 0.045 } else { 0.08 });
-    let field_border = theme.fg.alpha(if theme.light { 0.10 } else { 0.15 });
+    let field_border = theme.fg.alpha(if theme.high_contrast { 0.36 } else { 0.10 });
     let name_section = col()
         .w(inner_w)
         .gap(6.)
@@ -3133,7 +3114,7 @@ fn playlist_form_parts(
                 .radius(10.)
                 .continuous_corners()
                 .fill(field_bg)
-                .border(1., field_border)
+                .border(tokens::HAIRLINE, field_border)
                 .focus_ring_for("playlist-name-input", 1.5, 0., accent)
                 .on_background_press(|_: &mut Player, tx: &mut Tx| {
                     tx.focus_when_shown("playlist-name-input", false)
@@ -3291,8 +3272,7 @@ fn playlist_form_parts(
                 .radius(10.)
                 .continuous_corners()
                 .cursor(Cursor::Pointer)
-                .fill(accent.alpha(if theme.light { 0.075 } else { 0.11 }))
-                .border(1., accent.alpha(if theme.light { 0.22 } else { 0.26 }))
+                .fill(accent.alpha(if theme.light { 0.09 } else { 0.15 }))
                 .hover(accent.alpha(if theme.light { 0.12 } else { 0.17 }))
                 .press(accent.alpha(if theme.light { 0.18 } else { 0.23 }))
                 .press_scale(0.985)
@@ -3326,7 +3306,7 @@ fn playlist_form_parts(
                         .radius(10.)
                         .continuous_corners()
                         .fill(field_bg)
-                        .border(1., field_border)
+                        .border(tokens::HAIRLINE, field_border)
                         .focus_ring_for("playlist-url-input", 1.5, 0., accent)
                         .child(icon(&GLOBE, 14.).color(theme.fg.alpha(0.54)))
                         .child(
@@ -3530,8 +3510,6 @@ fn playlist_form_parts(
         .size(open_w, btn_h)
         .radius(10.)
         .continuous_corners()
-        .fill(accent.alpha(if theme.light { 0.075 } else { 0.12 }))
-        .border(1., accent.alpha(if theme.light { 0.22 } else { 0.28 }))
         .hover(accent.alpha(if theme.light { 0.13 } else { 0.19 }))
         .press(accent.alpha(0.24))
     } else {
@@ -3551,7 +3529,6 @@ fn playlist_form_parts(
             .radius(10.)
             .continuous_corners()
             .fill(theme.fg.alpha(if theme.light { 0.05 } else { 0.09 }))
-            .border(1., theme.fg.alpha(if theme.light { 0.08 } else { 0.13 }))
             .hover(theme.fg.alpha(if theme.light { 0.09 } else { 0.14 }))
             .press(theme.fg.alpha(0.18)),
         )
@@ -3619,7 +3596,7 @@ fn draft_source_row(
         .center_y()
         .justify_between()
         .radius(7.)
-        .fill(theme.fg.alpha(if theme.light { 0.036 } else { 0.05 }))
+        .hover(theme.fg.alpha(if theme.light { 0.045 } else { 0.065 }))
         .child(
             row()
                 .gap(7.)
@@ -3638,7 +3615,7 @@ fn draft_source_row(
                 .center_y()
                 .child(
                     styled_text(tag, tag_style)
-                        .color(theme.fg.alpha(0.46))
+                        .color(theme.fg.alpha(0.64))
                         .max_w(tag_w)
                         .truncate_fade(),
                 )

@@ -97,8 +97,8 @@
 
 前往 [**GitHub Releases**](https://github.com/zhangyuzhangyu233/Player-Land/releases/latest) 下载：
 
-- **安装包（推荐）**：`PlayerLand-0.1.0-Windows-x64-Setup.exe` — 原生 Win32 安装向导，支持自定义路径、桌面与开始菜单快捷方式及标准卸载。
-- **便携版**：`PlayerLand-0.1.0-Windows-x64-Portable.zip` — 解压即用，保留 `KTP-Island.exe` 与 `libmpv-2.dll` 在同一目录即可。
+- **安装包（推荐）**：`PlayerLand-0.1.5-Windows-x64-Setup.exe` — 原生 Win32 安装向导，支持自定义路径、桌面与开始菜单快捷方式及标准卸载。
+- **便携版**：`PlayerLand-0.1.5-Windows-x64-Portable.zip` — 解压即用，保留主程序与 `libmpv-2.dll` 在同一目录即可。
 
 > 启动后可将视频、音频或文件夹直接拖入窗口播放，或按 `Ctrl+O` 打开文件、`F2` 打开设置、`F1` 查看完整快捷键列表。
 

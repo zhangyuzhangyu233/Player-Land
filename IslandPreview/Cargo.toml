@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "ktp-island"
-version = "0.1.5-rc.1"
+version = "0.1.5"
 edition = "2024"
 publish = false
 

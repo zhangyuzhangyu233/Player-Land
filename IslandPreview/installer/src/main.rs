@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 const APP_NAME: &str = "Player Land";
 const APP_VERSION: &str = match option_env!("PLAYERLAND_VERSION") {
     Some(v) => v,
-    None => "0.1.5-rc1",
+    None => "0.1.5",
 };
 const APP_PUBLISHER: &str = "Kennie";
 const APP_HOMEPAGE: &str = "https://github.com/zhangyuzhangyu233";

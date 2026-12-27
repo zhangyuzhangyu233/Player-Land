@@ -41,9 +41,15 @@ static CTX_MUTE: Icon = Icon {
 pub(crate) enum ContextMenuKind {
     Stage,
     Pip,
+    BackgroundIsland,
+    HomeRecentList,
+    HomePlaylistList {
+        playlist_idx: Option<usize>,
+    },
     Media {
         path: PathBuf,
         playlist_idx: Option<usize>,
+        queue_idx: Option<usize>,
         is_recent: bool,
     },
     Playlist {
@@ -293,15 +299,181 @@ fn build_rows(s: &Player, kind: &ContextMenuKind, full: bool) -> Vec<MenuRow> {
                 },
             ]
         }
+        ContextMenuKind::BackgroundIsland => {
+            let playing = s.media.playing();
+            let audio = s.is_audio_media();
+            vec![
+                MenuRow::Action {
+                    key: "ctx-bg-toggle",
+                    label: if playing { "暂停".into() } else { "播放".into() },
+                    shortcut: Some("Space"),
+                    glyph: if playing { &CTX_PAUSE } else { &CTX_PLAY },
+                    destructive: false,
+                    on_press: Box::new(|s, tx| {
+                        s.toggle(tx);
+                        tx.animated();
+                    }),
+                },
+                MenuRow::Action {
+                    key: "ctx-bg-resume",
+                    label: "回到播放画面".into(),
+                    shortcut: None,
+                    glyph: &PIP_EXIT,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| s.resume_stage(tx)),
+                },
+                MenuRow::Action {
+                    key: "ctx-bg-mini",
+                    label: if audio {
+                        "悬浮音乐岛".into()
+                    } else {
+                        "画中画播放".into()
+                    },
+                    shortcut: Some("P"),
+                    glyph: &PIP,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| s.toggle_mini(tx)),
+                },
+                MenuRow::Divider,
+                MenuRow::Action {
+                    key: "ctx-bg-stop",
+                    label: "停止后台播放".into(),
+                    shortcut: None,
+                    glyph: &CLOSE,
+                    destructive: true,
+                    on_press: Box::new(|s, tx| s.stop_background(tx)),
+                },
+            ]
+        }
+        ContextMenuKind::HomeRecentList => {
+            let mut rows = Vec::new();
+            if s.home_drawer != Some(crate::HomeDrawer::Recent) {
+                rows.push(MenuRow::Action {
+                    key: "ctx-recent-open",
+                    label: "打开最近播放".into(),
+                    shortcut: None,
+                    glyph: &HISTORY,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| {
+                        s.open_home_drawer(crate::HomeDrawer::Recent, tx);
+                    }),
+                });
+            }
+            rows.push(MenuRow::Action {
+                key: "ctx-recent-open-file",
+                label: "打开本地文件…".into(),
+                shortcut: Some("Ctrl+O"),
+                glyph: &FILE_PLUS,
+                destructive: false,
+                on_press: Box::new(|s, tx| s.browse(false, tx)),
+            });
+            if !s.library.recent.is_empty() {
+                rows.push(MenuRow::Divider);
+                rows.push(MenuRow::Action {
+                    key: "ctx-recent-clear",
+                    label: "清空最近播放".into(),
+                    shortcut: None,
+                    glyph: &CLOSE,
+                    destructive: true,
+                    on_press: Box::new(|s, tx| {
+                        s.home_search = rune::TextEdit::default();
+                        s.library.clear_recent();
+                        s.covers.clear();
+                        s.hover.clear();
+                        s.message("已清空最近播放记录", tx);
+                        tx.animated();
+                    }),
+                });
+            }
+            rows
+        }
+        ContextMenuKind::HomePlaylistList { playlist_idx } => {
+            let mut rows = Vec::new();
+            if s.home_drawer != Some(crate::HomeDrawer::Playlist) {
+                rows.push(MenuRow::Action {
+                    key: "ctx-pl-list-open",
+                    label: "打开播放列表".into(),
+                    shortcut: None,
+                    glyph: &LIST,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| {
+                        s.open_home_drawer(crate::HomeDrawer::Playlist, tx);
+                    }),
+                });
+            }
+            if let Some(idx) = *playlist_idx
+                && let Some(pl) = s.library.playlists.get(idx)
+            {
+                let pl_name = pl.name.clone();
+                rows.push(MenuRow::Action {
+                    key: "ctx-pl-list-edit",
+                    label: "编辑播放列表".into(),
+                    shortcut: None,
+                    glyph: &EDIT,
+                    destructive: false,
+                    on_press: Box::new(move |s, tx| {
+                        s.edit_playlist_modal(idx, tx);
+                    }),
+                });
+                rows.push(MenuRow::Action {
+                    key: "ctx-pl-list-refresh",
+                    label: "刷新当前列表".into(),
+                    shortcut: None,
+                    glyph: &REFRESH,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| {
+                        s.library.rescan();
+                        s.covers.clear();
+                        s.hover.clear();
+                        s.message("已重新扫描播放列表", tx);
+                        tx.animated();
+                    }),
+                });
+                rows.push(MenuRow::Action {
+                    key: "ctx-pl-list-new",
+                    label: "新建播放列表…".into(),
+                    shortcut: None,
+                    glyph: &PLUS,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| s.open_playlist_modal(tx)),
+                });
+                rows.push(MenuRow::Divider);
+                rows.push(MenuRow::Action {
+                    key: "ctx-pl-list-delete",
+                    label: "移除此播放列表".into(),
+                    shortcut: None,
+                    glyph: &CLOSE,
+                    destructive: true,
+                    on_press: Box::new(move |s, tx| {
+                        s.library.remove_playlist(idx);
+                        s.source_menu = false;
+                        s.message(format!("已移除播放列表「{pl_name}」"), tx);
+                        tx.animated();
+                    }),
+                });
+            } else {
+                rows.push(MenuRow::Action {
+                    key: "ctx-pl-list-new",
+                    label: "新建播放列表…".into(),
+                    shortcut: None,
+                    glyph: &PLUS,
+                    destructive: false,
+                    on_press: Box::new(|s, tx| s.open_playlist_modal(tx)),
+                });
+            }
+            rows
+        }
         ContextMenuKind::Media {
             path,
             playlist_idx,
+            queue_idx,
             is_recent,
         } => {
             let is_stream = library::is_stream_url(path);
             let p_play = path.clone();
             let p_action = path.clone();
             let pl_idx = *playlist_idx;
+            let q_idx = *queue_idx;
             let file_name = library::file_label(path);
             let mut rows = vec![
                 MenuRow::Action {
@@ -311,7 +483,11 @@ fn build_rows(s: &Player, kind: &ContextMenuKind, full: bool) -> Vec<MenuRow> {
                     glyph: &CTX_PLAY,
                     destructive: false,
                     on_press: Box::new(move |s, tx| {
-                        s.open_from_search_media(p_play.clone(), pl_idx, tx);
+                        if let Some(qi) = q_idx {
+                            s.open_queue_index(qi, None, tx);
+                        } else {
+                            s.open_from_search_media(p_play.clone(), pl_idx, tx);
+                        }
                     }),
                 },
                 MenuRow::Divider,
@@ -359,7 +535,19 @@ fn build_rows(s: &Player, kind: &ContextMenuKind, full: bool) -> Vec<MenuRow> {
                     tx.animated();
                 }),
             });
-            if *is_recent {
+            if let Some(qi) = q_idx {
+                rows.push(MenuRow::Divider);
+                rows.push(MenuRow::Action {
+                    key: "ctx-media-remove-queue",
+                    label: "从播放队列移除".into(),
+                    shortcut: None,
+                    glyph: &CLOSE,
+                    destructive: true,
+                    on_press: Box::new(move |s, tx| {
+                        s.remove_from_queue(qi, tx);
+                    }),
+                });
+            } else if *is_recent {
                 let p_remove = path.clone();
                 rows.push(MenuRow::Divider);
                 rows.push(MenuRow::Action {
@@ -370,7 +558,27 @@ fn build_rows(s: &Player, kind: &ContextMenuKind, full: bool) -> Vec<MenuRow> {
                     destructive: true,
                     on_press: Box::new(move |s, tx| {
                         if s.library.remove_recent(&p_remove) {
+                            s.covers.clear();
+                            s.hover.clear();
                             s.message("已从最近播放记录中移除", tx);
+                            tx.animated();
+                        }
+                    }),
+                });
+            } else if let Some(idx) = pl_idx {
+                let p_remove = path.clone();
+                rows.push(MenuRow::Divider);
+                rows.push(MenuRow::Action {
+                    key: "ctx-media-remove-playlist",
+                    label: "从播放列表移除".into(),
+                    shortcut: None,
+                    glyph: &CLOSE,
+                    destructive: true,
+                    on_press: Box::new(move |s, tx| {
+                        if s.library.remove_from_playlist(idx, &p_remove) {
+                            s.covers.clear();
+                            s.hover.clear();
+                            s.message("已从播放列表中移除", tx);
                             tx.animated();
                         }
                     }),
@@ -426,11 +634,13 @@ fn build_rows(s: &Player, kind: &ContextMenuKind, full: bool) -> Vec<MenuRow> {
     }
 }
 
-pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Option<El> {
-    let menu = s.context_menu.as_ref()?;
+pub(super) fn view(host: El, s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> El {
+    let Some(menu) = s.context_menu.as_ref() else {
+        return host;
+    };
     let rows = build_rows(s, &menu.kind, full);
     if rows.is_empty() {
-        return None;
+        return host;
     }
 
     let ls = theme.layout_scale().clamp(0.95, 1.12);
@@ -467,8 +677,9 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Opti
     }
     let list_h = y_cursor;
     let menu_h = list_h + pad * 2.;
-    let menu_r = 14.0_f32;
-    let edge = 10.0_f32;
+    let menu_r = tokens::RADIUS_LG;
+    let item_r = tokens::concentric(menu_r, pad);
+    let edge = tokens::SPACE_2_5;
 
     // Smart cursor-anchored placement with automatic flip at right & bottom window edges.
     let flip_x = menu.x + 2. + menu_w > w - edge && menu.x - 2. - menu_w >= edge;
@@ -484,8 +695,8 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Opti
 
     let dark_stage = !s.showing_home();
     let fg = if dark_stage { white() } else { theme.fg };
-    let danger_fg = Color::srgb(if dark_stage || !theme.light { 0xff7b72 } else { 0xc62828 });
-    let div_col = fg.alpha(if dark_stage { 0.12 } else { 0.09 });
+    let danger_fg = tokens::semantic_coral(!dark_stage && theme.light);
+    let div_col = fg.alpha(if dark_stage { 0.075 } else { 0.068 });
 
     let mut list_wrap = el()
         .absolute(pad, pad)
@@ -502,7 +713,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Opti
         list_wrap = list_wrap.child(sliding_plate(
             "ctx-menu-hover",
             [0., hy, opt_w, row_h],
-            9.,
+            item_r,
             fg.alpha(if dark_stage { 0.12 } else if theme.light { 0.065 } else { 0.11 }),
             theme,
         ));
@@ -516,8 +727,8 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Opti
                 items_col = items_col.child(
                     el().size(opt_w, div_h)
                         .center_y()
-                        .px(8.)
-                        .child(el().size(opt_w - 16., 1.).fill(div_col)),
+                        .px(10.)
+                        .child(el().size(opt_w - 20., tokens::HAIRLINE).fill(div_col)),
                 );
             }
             MenuRow::SpeedBar => {
@@ -683,24 +894,31 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Opti
 
     if theme.motion {
         card = card
-            .frame_motion(Curve::Spring(Spring::new(0.26, 0.16)))
+            .frame_motion(Curve::Spring(Spring::new(0.24, 0.14)))
             .transition(
-                Transition::scale(0.86)
+                Transition::scale(0.92)
                     .combined(Transition::offset(enter_ox, enter_oy))
                     .combined(Transition::opacity()),
             )
             .transition_motion(
-                Curve::Spring(Spring::new(0.28, 0.22)),
-                Curve::tween(0.10, Easing::EASE_IN_OUT),
+                Curve::Spring(Spring::new(0.24, 0.18)),
+                Curve::tween(0.08, Easing::EASE_OUT),
+            )
+            .transition_opacity_motion(
+                Curve::tween(0.14, Easing::EASE_OUT),
+                Curve::tween(0.08, Easing::EASE_OUT),
             );
     } else {
         card = card.transition(Transition::none()).mount_whole();
     }
 
-    let host = el()
-        .key("context-menu-overlay")
+    // Keep the click-catcher scrim separate with `Transition::none()` inside the persistent
+    // `context-menu-host` so Rune never wraps the glass menu in an isolated retiring group layer.
+    let scrim = el()
+        .key("context-menu-scrim")
         .absolute(0., 0.)
         .size(w, h)
+        .transition(Transition::none())
         .modal_secondary_repost(true)
         .on_press(|s: &mut Player, tx: &mut Tx| {
             s.close_context_menu(tx);
@@ -708,7 +926,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, full: bool, theme: Theme) -> Opti
         .on_wheel(|s: &mut Player, _, tx| {
             s.close_context_menu(tx);
             true
-        })
-        .child(card);
-    Some(host)
+        });
+
+    host.child(scrim).child(card)
 }
