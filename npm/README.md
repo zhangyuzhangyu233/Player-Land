@@ -30,7 +30,7 @@ player-land
 
 - `--install`：下载并运行 `PlayerLand-<version>-Windows-x64-Setup.exe` 安装向导
 - `--update`：忽略本地缓存，强制重新下载该标签最新补丁包
-- `--tag <v0.1.5-rc1>`：指定要启动或安装的 GitHub Release 标签
+- `--tag <v0.1.5>`：指定要启动或安装的 GitHub Release 标签
 - `--clean-cache`：清理本地缓存的便携版文件（`%LOCALAPPDATA%\PlayerLand\npm-cache`）
 - `--version` / `--help`：查看版本与帮助
 
