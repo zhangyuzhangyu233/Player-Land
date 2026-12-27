@@ -1,0 +1,43 @@
+{
+  "name": "player-land",
+  "version": "0.1.5-rc.1",
+  "description": "Player Land — Native Rust + Apple Liquid Glass media player for Windows (CLI launcher & installer)",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Kennie (https://github.com/zhangyuzhangyu233)",
+  "homepage": "https://github.com/zhangyuzhangyu233/Player-Land",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhangyuzhangyu233/Player-Land.git",
+    "directory": "npm"
+  },
+  "bugs": {
+    "url": "https://github.com/zhangyuzhangyu233/Player-Land/issues"
+  },
+  "keywords": [
+    "player-land",
+    "media-player",
+    "video-player",
+    "music-player",
+    "mpv",
+    "rust",
+    "liquid-glass",
+    "windows"
+  ],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "player-land": "bin/player-land.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ]
+}

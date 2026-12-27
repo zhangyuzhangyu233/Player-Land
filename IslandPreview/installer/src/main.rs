@@ -10,7 +10,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 const APP_NAME: &str = "Player Land";
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = match option_env!("PLAYERLAND_VERSION") {
+    Some(v) => v,
+    None => "0.1.5-rc1",
+};
 const APP_PUBLISHER: &str = "Kennie";
 const APP_HOMEPAGE: &str = "https://github.com/zhangyuzhangyu233";
 const MAIN_EXE: &str = "PlayerLand.exe";

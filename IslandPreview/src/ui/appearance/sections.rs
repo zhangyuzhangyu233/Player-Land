@@ -866,7 +866,7 @@ fn voice_input_section(s: &Player, width: f32, theme: Theme) -> El {
             .child(
                 button(
                     "voice-import-btn",
-                    "从本地导入 ktp-exp-voice.exe",
+                    "从本地导入 player-land-voice.exe",
                     styled_text("本地导入…", theme.ty_caption()).color(theme.fg.alpha(0.84)),
                     |s, tx| {
                         s.browse_voice_module(tx);

@@ -23,4 +23,4 @@ cd experimental/voice-input
 cargo build --release
 ```
 
-编译产物 `ktp-exp-voice.exe` 可直接在 Player Land **设置 → 实验性 → 本地导入** 中加载使用。
+编译产物 `player-land-voice.exe` 可直接在 Player Land **设置 → 实验性 → 本地导入** 中加载使用。

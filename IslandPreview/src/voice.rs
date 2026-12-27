@@ -2,7 +2,7 @@
 mod hotwords;
 mod native;
 pub(crate) use hotwords::MediaTags;
-use ktp_exp_voice::capture::{CMD_RUNNING, CMD_STOP, CMD_CANCEL};
+use player_land_voice::capture::{CMD_RUNNING, CMD_STOP, CMD_CANCEL};
 use std::sync::atomic::AtomicU8;
 #[path = "../../experimental/voice-input/src/endpoint.rs"]
 mod endpoint;
@@ -17,12 +17,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const MODULE_ID: &str = "voice-input";
-pub const MODULE_BINARY: &str = "ktp-exp-voice.exe";
+pub const MODULE_BINARY: &str = "player-land-voice.exe";
 pub const MODULE_REPO_URL: &str =
     "https://github.com/zhangyuzhangyu233/Player-Land/tree/main/experimental/voice-input";
 pub const DOWNLOAD_URLS: [&str; 2] = [
-    "https://github.com/zhangyuzhangyu233/Player-Land/releases/latest/download/ktp-exp-voice-windows-x64.exe",
-    "https://raw.githubusercontent.com/zhangyuzhangyu233/Player-Land/main/experimental/voice-input/dist/ktp-exp-voice.exe",
+    "https://github.com/zhangyuzhangyu233/Player-Land/releases/latest/download/player-land-voice-windows-x64.exe",
+    "https://raw.githubusercontent.com/zhangyuzhangyu233/Player-Land/main/experimental/voice-input/dist/player-land-voice.exe",
 ];
 
 const MAX_BINARY_BYTES: u64 = 16 * 1024 * 1024; // 16 MB safety ceiling
@@ -816,7 +816,7 @@ impl VoiceService {
     }
 }
 
-/// Searches well-known local repo locations for a prebuilt `experimental/voice-input/dist/ktp-exp-voice.exe`
+/// Searches well-known local repo locations for a prebuilt `experimental/voice-input/dist/player-land-voice.exe`
 /// so developers and local-checkout users can install immediately even before publishing a GitHub release.
 fn find_local_repo_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -869,7 +869,7 @@ fn run_connection_test(mut cmd: Command) -> Result<u64, String> {
 }
 
 fn probe_microphones() -> Vec<String> {
-    ktp_exp_voice::capture::list_microphones().into_iter().map(|(_, name)| name).collect()
+    player_land_voice::capture::list_microphones().into_iter().map(|(_, name)| name).collect()
 }
 
 fn probe_binary_version(path: &Path) -> Result<String, String> {
@@ -891,9 +891,10 @@ fn probe_binary_version(path: &Path) -> Result<String, String> {
         return Err("所选程序不是有效的 Player Land 语音输入模块".into());
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let version = stdout
-        .trim()
-        .strip_prefix("ktp-exp-voice ")
+    let trimmed = stdout.trim();
+    let version = trimmed
+        .strip_prefix("player-land-voice ")
+        .or_else(|| trimmed.strip_prefix("ktp-exp-voice "))
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "所选程序未通过语音模块版本校验".to_owned())?;

@@ -1,11 +1,12 @@
-﻿param([switch]$SkipBuild)
+﻿param([switch]$SkipBuild, [string]$Version = '0.1.5-rc1')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$version = '0.1.0'
+$version = $Version
 $oldPath = $env:PATH
 $oldCargo = $env:CARGO_HOME
 $oldTarget = $env:CARGO_TARGET_DIR
+$oldInstallerVer = $env:PLAYERLAND_VERSION
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
@@ -25,7 +26,9 @@ try {
         Remove-Item -LiteralPath $stageRoot -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'KTP-Island\KTP-Island.exe') -Destination (Join-Path $payloadDir 'PlayerLand.exe') -Force
+    $builtExe = Join-Path $env:CARGO_TARGET_DIR 'release\ktp-island.exe'
+    $srcExe = if (Test-Path -LiteralPath $builtExe) { $builtExe } else { Join-Path $PSScriptRoot 'KTP-Island\KTP-Island.exe' }
+    Copy-Item -LiteralPath $srcExe -Destination (Join-Path $payloadDir 'PlayerLand.exe') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'KTP-Island\libmpv-2.dll') -Destination (Join-Path $payloadDir 'libmpv-2.dll') -Force
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'KTP-Island\Notices')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'KTP-Island\Notices') -Destination (Join-Path $payloadDir 'Notices') -Recurse -Force
@@ -42,8 +45,9 @@ try {
     Compress-Archive -LiteralPath $payloadDir -DestinationPath $portableZip -CompressionLevel Optimal -Force
 
     # 3. Compile native zero-dependency Rust Windows Setup stub (with Player Land icon + DPI-aware manifest).
+    $env:PLAYERLAND_VERSION = $version
     $installerManifest = Join-Path $PSScriptRoot 'installer\Cargo.toml'
-    cargo.exe build --manifest-path $installerManifest --release --message-format short
+    cargo.exe build --manifest-path $installerManifest --release --offline --message-format short
     if ($LASTEXITCODE) { throw '安装程序桩编译失败' }
 
     $stubExe = Join-Path $env:CARGO_TARGET_DIR 'release\playerland-setup.exe'
@@ -79,5 +83,6 @@ try {
     $env:PATH = $oldPath
     $env:CARGO_HOME = $oldCargo
     $env:CARGO_TARGET_DIR = $oldTarget
+    $env:PLAYERLAND_VERSION = $oldInstallerVer
     Pop-Location
 }

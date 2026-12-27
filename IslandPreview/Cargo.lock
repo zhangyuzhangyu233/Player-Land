@@ -60,19 +60,11 @@ name = "ktp-core"
 version = "0.1.0"
 
 [[package]]
-name = "ktp-exp-voice"
-version = "0.1.4"
-dependencies = [
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "ktp-island"
 version = "0.1.5-rc.1"
 dependencies = [
  "ktp-core",
- "ktp-exp-voice",
+ "player-land-voice",
  "rune",
  "rune-font",
  "rune-win-com",
@@ -90,6 +82,14 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "player-land-voice"
+version = "0.1.4"
+dependencies = [
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "proc-macro2"

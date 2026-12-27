@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "ktp-exp-voice"
+name = "player-land-voice"
 version = "0.1.4"
 dependencies = [
  "windows",

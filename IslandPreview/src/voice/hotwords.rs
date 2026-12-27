@@ -101,7 +101,7 @@ impl Sources {
         let deadline = now + Duration::from_millis(120);
         // Lazy single-COM-init property reader; avoids initializing COM at all if every tag is cached.
         #[cfg(windows)]
-        let mut tag_reader: Option<ktp_exp_voice::tags::Reader> = None;
+        let mut tag_reader: Option<player_land_voice::tags::Reader> = None;
 
         for (index, path) in self.paths.iter().enumerate() {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -173,7 +173,7 @@ impl Sources {
             } else {
                 #[cfg(windows)]
                 {
-                    let reader = tag_reader.get_or_insert_with(ktp_exp_voice::tags::Reader::new);
+                    let reader = tag_reader.get_or_insert_with(player_land_voice::tags::Reader::new);
                     reader.read(path).unwrap_or_default()
                 }
                 #[cfg(not(windows))]

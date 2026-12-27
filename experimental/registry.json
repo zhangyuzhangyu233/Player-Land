@@ -5,14 +5,14 @@
     {
       "id": "voice-input",
       "name": "语音输入（AI 听写）",
-      "version": "0.1.2",
+      "version": "0.1.4",
       "platform": "windows-x64",
-      "binary": "ktp-exp-voice.exe",
+      "binary": "player-land-voice.exe",
       "description": "在搜索框内固定语音听写按钮，采集麦克风并通过用户提供的语音听写 AI API 转为自然语言搜索词。",
       "path": "experimental/voice-input",
       "download_urls": [
-        "https://github.com/zhangyuzhangyu233/Player-Land/releases/latest/download/ktp-exp-voice-windows-x64.exe",
-        "https://raw.githubusercontent.com/zhangyuzhangyu233/Player-Land/main/experimental/voice-input/dist/ktp-exp-voice.exe"
+        "https://github.com/zhangyuzhangyu233/Player-Land/releases/latest/download/player-land-voice-windows-x64.exe",
+        "https://raw.githubusercontent.com/zhangyuzhangyu233/Player-Land/main/experimental/voice-input/dist/player-land-voice.exe"
       ]
     }
   ]

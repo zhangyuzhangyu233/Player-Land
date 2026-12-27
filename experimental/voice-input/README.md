@@ -1,6 +1,12 @@
 # Player Land 实验性语音听写
 
-在「设置 → 实验性」安装并启用语音听写。首页和桌面音乐岛的搜索框会出现语音按钮。说出「搜索海边日落」，搜索框会显示正在识别的文字。说完停顿或点击波形后，播放器用「海边日落」查找媒体。按 Esc 可以取消并恢复原来的查询。
+在「设置 → 实验性」安装并启用语音听写，或直接通过 npm 一键安装到本机模块目录：
+
+```bash
+npx player-land-voice
+```
+
+启用后，首页和桌面音乐岛的搜索框会出现语音按钮。说出「搜索海边日落」，搜索框会显示正在识别的文字。说完停顿或点击波形后，播放器用「海边日落」查找媒体。按 Esc 可以取消并恢复原来的查询。
 
 ## 识别方式
 
@@ -16,10 +22,10 @@
 
 ## 开发与自测
 
-主程序与可选组件共享 `src/endpoint.rs`，通过标准输入输出按行通信。运行仓库根目录的 `& ".\IslandPreview\build.ps1" -Test` 可测试并编译两者。打包后的组件位于 `experimental/voice-input/dist/ktp-exp-voice.exe`，已安装的旧模块需要更新到 0.1.3。
+主程序与可选组件共享 `src/endpoint.rs`，通过标准输入输出按行通信。运行仓库根目录的 `& ".\IslandPreview\build.ps1" -Test` 可测试并编译两者。打包后的组件位于 `experimental/voice-input/dist/player-land-voice.exe`。
 
 ```powershell
-$voice = ".\experimental\voice-input\dist\ktp-exp-voice.exe"
+$voice = ".\experimental\voice-input\dist\player-land-voice.exe"
 & $voice --version
 & $voice --list-mics
 & $voice --endpoint windows-offline --test

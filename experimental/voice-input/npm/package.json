@@ -1,0 +1,40 @@
+{
+  "name": "player-land-voice",
+  "version": "0.1.4",
+  "description": "Standalone optional voice dictation API helper module for Player Land (Windows x64)",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "player-land-voice": "bin/player-land-voice.mjs"
+  },
+  "files": [
+    "bin/player-land-voice.mjs",
+    "README.md"
+  ],
+  "keywords": [
+    "player-land",
+    "voice",
+    "dictation",
+    "asr",
+    "speech-to-text",
+    "windows"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhangyuzhangyu233/Player-Land.git",
+    "directory": "experimental/voice-input/npm"
+  },
+  "homepage": "https://github.com/zhangyuzhangyu233/Player-Land/tree/main/experimental/voice-input",
+  "bugs": {
+    "url": "https://github.com/zhangyuzhangyu233/Player-Land/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ]
+}

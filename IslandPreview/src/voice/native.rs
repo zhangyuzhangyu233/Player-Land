@@ -1,6 +1,6 @@
 //! Local dictation runs in the player. No helper, command line, API key or temporary audio.
 use super::{hotwords::Sources, VoiceTarget, WorkerMsg};
-use ktp_exp_voice::{capture::*, offline};
+use player_land_voice::{capture::*, offline};
 use rune::Waker;
 use std::{
     collections::VecDeque,

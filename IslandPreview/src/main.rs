@@ -862,7 +862,7 @@ impl Player {
 
     pub(crate) fn browse_voice_module(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
-            title: "选择 experimental/voice-input 语音模块 (ktp-exp-voice.exe)".into(),
+            title: "选择 experimental/voice-input 语音模块 (player-land-voice.exe)".into(),
             ..Default::default()
         }
         .filter("实验性语音模块", &["exe"]);

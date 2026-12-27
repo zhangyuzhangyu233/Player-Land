@@ -1,9 +1,9 @@
-//! Player Land Experimental Module: Voice Input (`ktp-exp-voice`)
+//! Player Land Experimental Module: Voice Input (`player-land-voice`)
 //!
 //! Native microphone capture, offline dictation and WinHTTP speech APIs.
 
 mod endpoint;
-use ktp_exp_voice::{capture::*, offline};
+use player_land_voice::{capture::*, offline};
 use endpoint::{ApiProtocol, Endpoint};
 
 use std::io::{self, BufRead, Write};
@@ -166,7 +166,7 @@ fn main() {
     };
 
     if cli.version {
-        emit(&format!("ktp-exp-voice {VERSION}"));
+        emit(&format!("player-land-voice {VERSION}"));
         return;
     }
 

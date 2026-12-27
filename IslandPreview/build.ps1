@@ -29,7 +29,7 @@ try {
         if ($LASTEXITCODE) { throw '编译实验性语音模块失败' }
         $expDist = Join-Path $root 'experimental\voice-input\dist'
         New-Item -ItemType Directory -Force -Path $expDist | Out-Null
-        Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\ktp-exp-voice.exe" -Destination (Join-Path $expDist 'ktp-exp-voice.exe') -Force
+        Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\player-land-voice.exe" -Destination (Join-Path $expDist 'player-land-voice.exe') -Force
     }
     if ($Test) {
         cargo.exe test @flags
