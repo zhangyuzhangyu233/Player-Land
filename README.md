@@ -159,7 +159,7 @@
    ./IslandPreview/build-installer.ps1 -SkipBuild
    ```
 
-> **提示**：更新 `assets/player-land.svg` 后，可在 `IslandPreview` 目录下执行 `cargo run --release --example icon` 重新生成多尺寸 `assets/ktp.ico`。
+使用 Node.js 22 或更新版本，在仓库根目录执行 `node tools/prism-island.mjs` 生成应用图标与首页标志，再执行 `node tools/banner.mjs` 同步深浅色横幅。
 
 ---
 

@@ -24,6 +24,6 @@ Windows 构建脚本会通过 Git 检查并按需应用 [Rune 浮层拖放补丁
 - `src/video/sampler.rs` 从 libmpv 绘制后的 D3D11 纹理取样，每 120 毫秒最多一次。按 16 × 9 分区分别复制 4 × 4 像素，再非阻塞地读回共 9 KiB。关闭跟随模式后停止采样。
 - `src/palette.rs` 用 OKLab 提取视频和封面的主色。播放岛共用背景模糊、着色和边缘高光。取色来源是显示用 BGRA8 纹理，未实现独立的 HDR 输出管线。
 - `../crates/ktp-core/src/meter.rs` 在均衡器后取样，`src/ui/light.rs` 平滑频段变化，`src/ui/flow.wgsl` 绘制音乐页和音乐岛的流光。关闭界面动效会移除分析滤镜。
-- 首页与关于页共用 `../assets/player-land.svg`。修改后在本目录执行 `cargo run --release --example icon` 可重新生成 Windows 应用和安装程序使用的多尺寸图标。
+- 首页、空列表、关于页和 Windows 图标共用 `tools/prism-island.mjs` 的渲染结果。请在仓库根目录执行 `node tools/prism-island.mjs` 和 `node tools/banner.mjs`。
 
 原生界面与播放测试由 `playback-test` 特性启用，运行时使用 `--test-playback` 和 `KTP_TEST_CLIP` 本地片源。测试会写入 `QA`。追加 `KTP_TEST_FOLDER` 可用包含封面或视频的测试目录检查列表、下拉菜单和窄屏。额外设置 `KTP_ISLAND_DEMO=1` 可用 FFmpeg 录制应用自身帧到 `preview/island.mp4`，请使用长度至少 19 秒的测试片。便携版不包含测试功能或演示视频。

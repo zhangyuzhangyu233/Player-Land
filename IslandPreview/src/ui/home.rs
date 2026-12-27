@@ -2,122 +2,18 @@ use super::*;
 use crate::covers::CoverKey;
 use crate::library::{self, HomeSource};
 use crate::{HomeDrawer, PlaylistSourceKind};
-use rune::{ElementShader, Icon, LineCap, ShaderSpec, Shadow, Shape, TextEdit, canvas, edit_access_opt, text_input};
+use rune::{ElementShader, Icon, ShaderSpec, TextEdit, edit_access_opt, text_input};
 use std::sync::LazyLock;
 
-fn google_fluid_color(t: f32) -> Color {
-    let stops = [
-        (0.00_f32, Color::srgb(0x4285f4)), // Google Blue
-        (0.32_f32, Color::srgb(0x34a853)), // Google Green
-        (0.66_f32, Color::srgb(0xfbbc04)), // Google Yellow
-        (1.00_f32, Color::srgb(0xea4335)), // Google Red
-    ];
-    let t = t.clamp(0.0, 1.0);
-    for pair in stops.windows(2) {
-        let (t0, c0) = pair[0];
-        let (t1, c1) = pair[1];
-        if t <= t1 {
-            let f = ((t - t0) / (t1 - t0).max(1e-5)).clamp(0.0, 1.0);
-            return c0.mix(c1, f);
-        }
-    }
-    stops[3].1
-}
-
-/// Static Player Land brand logo: our signature Dynamic Island stadium pill wrapped in
-/// a Google-2025 4-hue fluid progress ring with a sculpted white play mark inside.
-/// Geometry is built once and cached in `BRAND_RING` so Home frames do zero trig/Vec allocation.
+/// The same cropped glass mark is shared by Home, the empty list and About.
 pub(super) fn brand_logo(width: f32) -> El {
-    static BRAND_RING: LazyLock<Shape> = LazyLock::new(|| {
-        let (cx, cy, hs, rad) = (95.0_f32, 51.0_f32, 44.0_f32, 45.0_f32);
-        let stadium_pt = |u: f32| -> [f32; 2] {
-            use std::f32::consts::{FRAC_PI_2, PI};
-            let top_seg = hs;
-            let arc_len = PI * rad;
-            let bot_seg = 2.0 * hs;
-            let total = 4.0 * hs + 2.0 * arc_len;
-            let d = (u.rem_euclid(1.0)) * total;
-            if d < top_seg {
-                [cx + d, cy - rad]
-            } else if d < top_seg + arc_len {
-                let a = -FRAC_PI_2 + (d - top_seg) / rad;
-                [cx + hs + rad * a.cos(), cy + rad * a.sin()]
-            } else if d < top_seg + arc_len + bot_seg {
-                let s = d - (top_seg + arc_len);
-                [cx + hs - s, cy + rad]
-            } else if d < top_seg + 2.0 * arc_len + bot_seg {
-                let a = FRAC_PI_2 + (d - (top_seg + arc_len + bot_seg)) / rad;
-                [cx - hs + rad * a.cos(), cy + rad * a.sin()]
-            } else {
-                let s = d - (top_seg + 2.0 * arc_len + bot_seg);
-                [cx - hs + s, cy - rad]
-            }
-        };
-
-        let track_pts: Vec<[f32; 2]> = (0..64).map(|i| stadium_pt(i as f32 / 64.0)).collect();
-        let mut ring = Shape::new().view_box(190.0, 102.0).stroke_with(
-            track_pts,
-            true,
-            11.4,
-            LineCap::Round,
-            Color::srgb(0x8a92a1).alpha(0.24),
-        );
-
-        const ARC_SEGS: usize = 44;
-        const PROGRESS: f32 = 0.74;
-        for i in 0..ARC_SEGS {
-            let u0 = (i as f32 / ARC_SEGS as f32) * PROGRESS;
-            let u1 = ((i + 1) as f32 / ARC_SEGS as f32) * PROGRESS;
-            let u_mid = 0.5 * (u0 + u1) / PROGRESS;
-            let c = google_fluid_color(u_mid);
-            ring = ring.stroke_with(
-                vec![stadium_pt(u0), stadium_pt(0.5 * (u0 + u1)), stadium_pt(u1)],
-                false,
-                11.4,
-                LineCap::Round,
-                c,
-            );
-        }
-        ring
+    static LOGO: LazyLock<rune::Pixels> = LazyLock::new(|| {
+        let rgba: &[u8; 242 * 154 * 4] = include_bytes!("../../../assets/player-land.rgba");
+        rune::Pixels::from_rgba(242, 154, rgba.to_vec())
     });
-
-    let height = (width * (102.0 / 190.0)).round();
-
-    static BRAND_PLAY: Icon = Icon {
-        name: "brand-play",
-        view: 100.0,
-        body: r#"<path fill="currentColor" d="M32 23 C32 16 39.5 11.7 45.6 15.2 L81.8 36.2 C87.9 39.7 87.9 48.3 81.8 51.8 L45.6 72.8 C39.5 76.3 32 72 32 65 Z" transform="translate(0 6)"/>"#,
-    };
-
-    let pad_x = (width * (6.2 / 190.0)).max(1.5);
-    let pad_y = (height * (6.2 / 102.0)).max(1.5);
-    let core_w = (width - pad_x * 2.0).max(8.0);
-    let core_h = (height - pad_y * 2.0).max(8.0);
-    let core_r = core_h * 0.5;
-    let play_sz = (core_h * 0.62).round();
-
-    let core = el()
-        .absolute(pad_x, pad_y)
-        .size(core_w, core_h)
-        .radius(core_r)
-        .clip_rounded(core_r)
-        .center()
-        .gradient(Color::srgb(0x232732), Color::srgb(0x13161d))
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 1.5,
-            spread: 0.0,
-            color: Color::WHITE.alpha(0.22),
-            inset: true,
-        })
-        .shadow(6.0, 18.0, Color::BLACK.alpha(0.22))
-        .child(icon(&BRAND_PLAY, play_sz).color(Color::WHITE));
-
     el().key("home-brand-logo")
-        .size(width, height)
-        .child(core)
-        .child(canvas(BRAND_RING.clone()).absolute(0.0, 0.0).size(width, height))
+        .size(width, (width * 154. / 242.).round())
+        .pixels_fit(&LOGO, SurfaceFit::Fill)
 }
 
 static SHORE_SHADER: LazyLock<ShaderSpec> =
