@@ -22,20 +22,27 @@
 
 use super::*;
 use crate::covers::CoverKey;
+use crate::IslandDrop;
 use crate::settings::{PlayOrder, Settings};
 use rune::{
     Drag, Edge, LineCap, LoopSpec, NativeSurface, OverlayPlacement, Phase, Pixels, Shape, Spring,
-    WheelEvent, canvas,
+    TextEdit, WheelEvent, canvas, text_input,
 };
+use std::sync::Arc;
 
 pub(crate) const AUDIO_OVERLAY_W: f32 = 680.;
-pub(crate) const AUDIO_OVERLAY_H: f32 = 192.;
+pub(crate) const AUDIO_OVERLAY_H: f32 = 380.;
 
 const MARGIN_X: f32 = 16.;
 const MARGIN_TOP: f32 = 10.;
 const MARGIN_BOTTOM: f32 = 24.;
 
 const PILL_H: f32 = 40.;
+const DROP_PILL_H: f32 = 52.;
+pub(super) const REBOUND: Spring = Spring::new(0.34, 0.34);
+pub(super) const EXPAND: Spring = Spring::new(0.39, 0.32);
+pub(super) const COLLAPSE: Spring = Spring::new(0.35, 0.24);
+const ENTRANCE: Spring = Spring::new(0.35, 0.34);
 const COVER_INSET: f32 = 5.;
 const COVER_REST: f32 = PILL_H - 2. * COVER_INSET;
 const DISC_RIGHT: f32 = COVER_INSET + COVER_REST;
@@ -178,6 +185,7 @@ fn work_area_for_point(cx: f32, cy: f32) -> Option<[f32; 4]> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AudioFeedback {
+    Notice(String),
     Volume,
     Jump(f64),
     Speed(f64),
@@ -189,6 +197,7 @@ impl AudioFeedback {
     fn from_feedback(f: &Feedback) -> Option<Self> {
         match f {
             Feedback::Volume => Some(Self::Volume),
+            Feedback::Message(msg) => Some(Self::Notice(msg.clone())),
             Feedback::Jump(d) => Some(Self::Jump(*d)),
             Feedback::Speed(r) => Some(Self::Speed(*r)),
             Feedback::Order(o) => Some(Self::Order(*o)),
@@ -210,7 +219,6 @@ pub(crate) struct AudioIslandSnapshot {
     pub(crate) ended: bool,
     pub(crate) loaded: bool,
     pub(crate) time: f64,
-    pub(crate) progress: f32,
     pub(crate) duration: f64,
     pub(crate) volume: f64,
     pub(crate) muted: bool,
@@ -232,6 +240,10 @@ pub(crate) struct AudioIslandSnapshot {
     pub(crate) album_art_only: bool,
     pub(crate) surface: Option<NativeSurface>,
     pub(crate) feedback: Option<AudioFeedback>,
+    pub(crate) search_catalog: Arc<omni_search::OmniCatalog>,
+    pub(crate) voice_enabled: bool,
+    pub(crate) voice_ready: bool,
+    pub(crate) voice_wave: super::VoiceWave,
 }
 
 impl Default for AudioIslandSnapshot {
@@ -244,7 +256,6 @@ impl Default for AudioIslandSnapshot {
             ended: false,
             loaded: false,
             time: 0.,
-            progress: 0.,
             duration: 0.,
             volume: 100.,
             muted: false,
@@ -266,6 +277,10 @@ impl Default for AudioIslandSnapshot {
             album_art_only: false,
             surface: None,
             feedback: None,
+            search_catalog: Arc::new(omni_search::OmniCatalog::default()),
+            voice_enabled: false,
+            voice_ready: false,
+            voice_wave: super::VoiceWave::default(),
         }
     }
 }
@@ -273,13 +288,6 @@ impl Default for AudioIslandSnapshot {
 impl AudioIslandSnapshot {
     pub(crate) fn from_player(s: &Player) -> Self {
         let cur = s.scrub.map_or(s.media.time, |sc| sc.time);
-        let progress = if s.media.phase == ktp_core::Phase::Ended {
-            1.
-        } else if s.media.duration > 0. {
-            (cur / s.media.duration).clamp(0., 1.) as f32
-        } else {
-            0.
-        };
         let lyric = s
             .lyrics
             .current
@@ -314,7 +322,6 @@ impl AudioIslandSnapshot {
             ended: s.media.phase == ktp_core::Phase::Ended,
             loaded: s.media.loaded(),
             time: cur,
-            progress,
             duration: s.media.duration,
             volume: s.media.volume,
             muted: s.media.muted,
@@ -336,6 +343,10 @@ impl AudioIslandSnapshot {
             album_art_only: s.media.album_art_only,
             surface,
             feedback,
+            search_catalog: s.cached_omni_catalog(),
+            voice_enabled: s.voice_button_visible(),
+            voice_ready: s.voice.config.is_ready(),
+            voice_wave: s.voice_wave.for_target(crate::voice::VoiceTarget::AudioIslandSearch),
         }
     }
 
@@ -355,7 +366,6 @@ impl AudioIslandSnapshot {
             && self.ended == other.ended
             && self.loaded == other.loaded
             && (self.time - other.time).abs() < 0.05
-            && (self.progress - other.progress).abs() < 2e-4
             && (self.duration - other.duration).abs() < 0.01
             && (self.volume - other.volume).abs() < 0.05
             && self.muted == other.muted
@@ -376,6 +386,9 @@ impl AudioIslandSnapshot {
             && self.cover_rev == other.cover_rev
             && self.album_art_only == other.album_art_only
             && self.feedback == other.feedback
+            && self.voice_enabled == other.voice_enabled
+            && self.voice_ready == other.voice_ready
+            && self.voice_wave == other.voice_wave
     }
 
     fn needs_spring(&self, prev: &Self) -> bool {
@@ -433,11 +446,20 @@ impl AudioIslandSnapshot {
 pub(crate) struct AudioOverlayState {
     pub(crate) snap: AudioIslandSnapshot,
     pub(crate) hovered: bool,
+    pointer_over: bool,
     pub(crate) hover_anchor_w: f32,
     pub(crate) hover_btn: Option<usize>,
     pub(crate) scrub: Option<crate::island::Scrub>,
     pub(crate) anchor: DockAnchor,
-    last_screen_rect: Option<[f32; 4]>,
+    pub(crate) pointer: Option<[f32; 2]>,
+    pub(crate) backdrop_gen: u64,
+    pub(crate) drop_intent: Option<IslandDrop>,
+    pub(crate) search_open: bool,
+    pub(crate) search: TextEdit,
+    pub(crate) search_idx: usize,
+    reveal_start: Option<f64>,
+    reveal_progress: f32,
+    last_screen_anchor: Option<[f32; 2]>,
     pending_reanchor: Option<[f32; 4]>,
     reanchor_armed: bool,
     reanchor_at: Option<f64>,
@@ -445,8 +467,24 @@ pub(crate) struct AudioOverlayState {
 }
 
 impl AudioOverlayState {
+    // The overlay survives hide/show. Replay the entrance on each handoff,
+    // without restarting it on artwork, progress or lyric updates.
+    pub(crate) fn reveal(&mut self, snap: AudioIslandSnapshot, tx: &mut Tx) {
+        self.reset_hover();
+        self.snap = snap;
+        if self.snap.settings.motion {
+            self.reveal_progress = 0.;
+            self.reveal_start = Some(tx.clock());
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+    }
+
     pub(crate) fn apply(&mut self, next: AudioIslandSnapshot, tx: &mut Tx) -> bool {
+        if next.playing {
+            super::desktop_backdrop::request_refresh(false);
+        }
         if self.snap.same_visual(&next) {
+            self.snap.search_catalog = next.search_catalog;
             return false;
         }
         let animate = self.snap.needs_spring(&next);
@@ -458,23 +496,50 @@ impl AudioOverlayState {
     }
 
     pub(crate) fn reset_hover(&mut self) {
+        self.reveal_start = None;
+        self.drop_intent = None;
+        self.pending_reanchor = None;
+        self.reanchor_at = None;
+        self.reanchor_armed = false;
+        self.last_screen_anchor = None;
         self.hovered = false;
+        self.pointer_over = false;
         self.hover_anchor_w = 0.;
         self.hover_btn = None;
         self.scrub = None;
+        self.pointer = None;
+        self.search_open = false;
+        self.search = TextEdit::default();
+        self.search_idx = 0;
     }
 
     fn observe_screen_rect(&mut self, rect: [f32; 4]) {
-        if self.hovered || self.scrub.is_some() || rect[2] < 40. || rect[3] < 20. {
+        let [x, y, w, h] = rect;
+        if w < 40. || h < 20. {
             return;
         }
-        let moved = self.last_screen_rect.is_none_or(|prev| {
-            (prev[0] - rect[0]).abs() > 2. || (prev[1] - rect[1]).abs() > 2.
+        // Track the docked edge, not the upper-left corner which moves during
+        // every centered morph. Refresh while the window is dragged even open.
+        let ax = match self.anchor.x {
+            AnchorX::Left => x,
+            AnchorX::Center => x + 0.5 * w,
+            AnchorX::Right => x + w,
+        };
+        let ay = if self.anchor.y == AnchorY::Bottom { y + h } else { y };
+        let moved = self.last_screen_anchor.is_none_or(|[px, py]| {
+            (px - ax).abs() > 2. || (py - ay).abs() > 2.
         });
-        self.last_screen_rect = Some(rect);
         if moved {
+            self.last_screen_anchor = Some([ax, ay]);
+            super::desktop_backdrop::request_refresh(true);
             self.pending_reanchor = Some(rect);
-            self.reanchor_armed = true;
+        }
+        if self.hovered || self.search_open || self.scrub.is_some() || self.drop_intent.is_some() {
+            self.reanchor_at = None;
+            self.reanchor_armed = false;
+        } else if self.pending_reanchor.is_some() {
+            self.pending_reanchor = Some(rect);
+            self.reanchor_armed |= moved || self.reanchor_at.is_none();
         }
     }
 
@@ -510,6 +575,16 @@ impl AudioOverlayState {
 }
 
 pub(crate) fn overlay_poll(st: &mut AudioOverlayState, now: f64, tx: &mut Tx) -> bool {
+    if let Some(start) = st.reveal_start {
+        let elapsed = (now - start).max(0.) as f32;
+        st.reveal_progress = ENTRANCE.sample(0., 0., 1., elapsed).0;
+        if elapsed >= 0.6 || !st.snap.settings.motion {
+            st.reveal_start = None;
+        } else {
+            tx.wake_after(std::time::Duration::from_millis(8));
+        }
+        return true;
+    }
     if st.reanchor_armed {
         st.reanchor_armed = false;
         let due = now + 0.14;
@@ -525,7 +600,7 @@ pub(crate) fn overlay_poll(st: &mut AudioOverlayState, now: f64, tx: &mut Tx) ->
     false
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum IslandAction {
     TogglePlay,
     Prev,
@@ -536,12 +611,22 @@ enum IslandAction {
     ExitMini,
     Quit,
     Wheel(WheelEvent),
+    DropHover(Option<IslandDrop>),
+    DropFiles(Vec<std::path::PathBuf>, IslandDrop),
     DragVolume { raw: f64, dragging: bool },
     ScrubBegin { x: f32, abs: f64 },
     ScrubMove { x: f32, lift: f32, span: f32, dur: f64, abs: f64 },
     ScrubEnd { x: f32, lift: f32, span: f32, dur: f64, abs: f64, cancelled: bool, orig: f64 },
     CapsuleHover { over: bool, resting_w: f32 },
     ButtonHover(Option<usize>),
+    ToggleSearch,
+    CloseSearch,
+    DismissSearchOutside,
+    ClearSearch,
+    ToggleVoice,
+    CancelVoice,
+    MoveSearchIdx { delta: isize, len: usize },
+    ExecuteOmni(omni_search::OmniHitKind),
 }
 
 fn dismiss_expanded_toast(s: &mut Player) {
@@ -572,7 +657,22 @@ fn dispatch_player(s: &mut Player, action: IslandAction, tx: &mut Tx) {
         IslandAction::ExitMini => s.exit_mini(tx),
         IslandAction::Quit => {
             s.remember_position();
+            s.flush_window_size();
             tx.quit();
+        }
+        IslandAction::DropHover(intent) => {
+            if s.island.audio_drop_intent == intent { return; }
+            s.island.audio_drop_intent = intent;
+            if intent.is_some() && !s.showing_home() && !s.is_mini() {
+                s.reveal(tx);
+            }
+            tx.animated();
+        }
+        IslandAction::DropFiles(paths, action) => {
+            s.island.audio_drop_intent = None;
+            s.island.audio_island_search_open = false;
+            tx.blur();
+            s.open_island_drop(paths, action, tx);
         }
         IslandAction::Wheel(e) => {
             s.wheel(e, tx);
@@ -610,6 +710,13 @@ fn dispatch_player(s: &mut Player, action: IslandAction, tx: &mut Tx) {
             s.seek(target, true);
         }
         IslandAction::CapsuleHover { over, resting_w } => {
+            s.island.audio_island_pointer_over = over;
+            if !over && s.island.audio_island_search_open {
+                return;
+            }
+            if over && s.island.audio_drop_intent.is_some() {
+                return;
+            }
             if s.island.audio_island_hovered != over {
                 s.island.audio_island_hovered = over;
                 s.island.audio_island_hover_w = if over { resting_w } else { 0. };
@@ -625,13 +732,96 @@ fn dispatch_player(s: &mut Player, action: IslandAction, tx: &mut Tx) {
             Some(i) => s.hover.enter(HoverGroup::AudioIsland, i, tx),
             None => s.hover.leave_group(HoverGroup::AudioIsland, tx),
         },
+        IslandAction::ToggleSearch => {
+            s.island.audio_island_search_open = !s.island.audio_island_search_open;
+            s.island.audio_island_search = TextEdit::default();
+            s.island.audio_island_search_idx = 0;
+            if s.island.audio_island_search_open {
+                s.island.audio_island_hovered = true;
+                tx.focus_when_shown("audio-island-search", false);
+            } else {
+                if !s.island.audio_island_pointer_over {
+                    s.island.audio_island_hovered = false;
+                    s.island.audio_island_hover_w = 0.;
+                    s.hover.leave_group(HoverGroup::AudioIsland, tx);
+                    s.hover_volume(false, tx);
+                    dismiss_expanded_toast(s);
+                }
+                tx.blur();
+            }
+            tx.animated();
+        }
+        IslandAction::CloseSearch => {
+            s.cancel_voice_dictation(tx);
+            s.island.audio_island_search_open = false;
+            s.island.audio_island_search = TextEdit::default();
+            s.island.audio_island_search_idx = 0;
+            if !s.island.audio_island_pointer_over {
+                s.island.audio_island_hovered = false;
+                s.island.audio_island_hover_w = 0.;
+                s.hover.leave_group(HoverGroup::AudioIsland, tx);
+                s.hover_volume(false, tx);
+                dismiss_expanded_toast(s);
+            }
+            tx.blur();
+            tx.animated();
+        }
+        IslandAction::DismissSearchOutside => {
+            if !s.island.audio_island_search_open {
+                return;
+            }
+            s.cancel_voice_dictation(tx);
+            s.island.audio_island_search_open = false;
+            s.island.audio_island_search = TextEdit::default();
+            s.island.audio_island_search_idx = 0;
+            s.island.audio_island_pointer_over = false;
+            s.island.audio_island_hovered = false;
+            s.island.audio_island_hover_w = 0.;
+            s.hover.leave_group(HoverGroup::AudioIsland, tx);
+            s.hover_volume(false, tx);
+            dismiss_expanded_toast(s);
+            tx.blur();
+            tx.animated();
+        }
+        IslandAction::ClearSearch => {
+            s.island.audio_island_search = TextEdit::default();
+            s.island.audio_island_search_idx = 0;
+            tx.focus_when_shown("audio-island-search", false);
+            tx.animated();
+        }
+        IslandAction::ToggleVoice => {
+            s.toggle_voice_dictation(crate::voice::VoiceTarget::AudioIslandSearch, tx);
+        }
+        IslandAction::CancelVoice => s.cancel_voice_dictation(tx),
+        IslandAction::MoveSearchIdx { delta, len } => {
+            if len > 0 {
+                let cur = s.island.audio_island_search_idx.min(len - 1) as isize;
+                s.island.audio_island_search_idx = (cur + delta).rem_euclid(len as isize) as usize;
+                tx.animated();
+            }
+        }
+        IslandAction::ExecuteOmni(kind) => {
+            s.island.audio_island_search_open = false;
+            s.island.audio_island_search = TextEdit::default();
+            s.island.audio_island_search_idx = 0;
+            tx.blur();
+            omni_search::execute_from_overlay(s, kind, tx);
+        }
     }
 }
 
 fn dispatch_overlay(st: &mut AudioOverlayState, action: IslandAction, tx: &mut Tx) {
     match action {
         IslandAction::CapsuleHover { over, resting_w } => {
-            if over && st.pending_reanchor.is_some() {
+            super::desktop_backdrop::request_refresh(true);
+            st.pointer_over = over;
+            if !over && st.search_open {
+                return;
+            }
+            if over && st.drop_intent.is_some() {
+                return;
+            }
+            if over && (st.reanchor_armed || st.reanchor_at.is_some()) {
                 st.settle_edge_anchor(tx);
             }
             if st.hovered != over {
@@ -639,6 +829,7 @@ fn dispatch_overlay(st: &mut AudioOverlayState, action: IslandAction, tx: &mut T
                 st.hover_anchor_w = if over { resting_w } else { 0. };
                 if !over {
                     st.hover_btn = None;
+                    st.pointer = None;
                     // Clear toast already handled inline inside the expanded card so collapsing
                     // back to the lyric pill never replays a stale feedback pill.
                     if matches!(
@@ -660,6 +851,111 @@ fn dispatch_overlay(st: &mut AudioOverlayState, action: IslandAction, tx: &mut T
                 st.hover_btn = idx;
                 tx.animated();
             }
+        }
+        IslandAction::ToggleSearch => {
+            st.search_open = !st.search_open;
+            st.search = TextEdit::default();
+            st.search_idx = 0;
+            super::desktop_backdrop::request_refresh(true);
+            if st.search_open {
+                st.hovered = true;
+                crate::request_audio_overlay_keys();
+                tx.focus_when_shown("audio-island-search", false);
+            } else {
+                if !st.pointer_over {
+                    st.hovered = false;
+                    st.hover_anchor_w = 0.;
+                    st.hover_btn = None;
+                    st.pointer = None;
+                    crate::send_to_main(|s, tx| {
+                        s.hover_volume(false, tx);
+                        dismiss_expanded_toast(s);
+                    });
+                }
+                tx.blur();
+                crate::release_audio_overlay_keys();
+            }
+            tx.animated();
+        }
+        IslandAction::CloseSearch => {
+            crate::send_to_main(|s, tx| s.cancel_voice_dictation(tx));
+            st.search_open = false;
+            st.search = TextEdit::default();
+            st.search_idx = 0;
+            if !st.pointer_over {
+                st.hovered = false;
+                st.hover_anchor_w = 0.;
+                st.hover_btn = None;
+                st.pointer = None;
+                crate::send_to_main(|s, tx| {
+                    s.hover_volume(false, tx);
+                    dismiss_expanded_toast(s);
+                });
+            }
+            tx.blur();
+            crate::release_audio_overlay_keys();
+            super::desktop_backdrop::request_refresh(true);
+            tx.animated();
+        }
+        IslandAction::DismissSearchOutside => {
+            if !st.search_open {
+                return;
+            }
+            crate::send_to_main(|s, tx| s.cancel_voice_dictation(tx));
+            st.search_open = false;
+            st.search = TextEdit::default();
+            st.search_idx = 0;
+            st.pointer_over = false;
+            st.hovered = false;
+            st.hover_anchor_w = 0.;
+            st.hover_btn = None;
+            st.pointer = None;
+            if matches!(
+                st.snap.feedback,
+                Some(AudioFeedback::Order(_) | AudioFeedback::Volume | AudioFeedback::Track { .. })
+            ) {
+                st.snap.feedback = None;
+            }
+            crate::send_to_main(|s, tx| {
+                s.hover_volume(false, tx);
+                dismiss_expanded_toast(s);
+            });
+            tx.blur();
+            crate::release_audio_overlay_keys();
+            super::desktop_backdrop::request_refresh(true);
+            tx.animated();
+        }
+        IslandAction::ClearSearch => {
+            st.search = TextEdit::default();
+            st.search_idx = 0;
+            tx.focus_when_shown("audio-island-search", false);
+            tx.animated();
+        }
+        IslandAction::ToggleVoice => {
+            crate::send_to_main(|s, tx| {
+                s.toggle_voice_dictation(crate::voice::VoiceTarget::AudioIslandSearch, tx);
+            });
+            tx.animated();
+        }
+        IslandAction::CancelVoice => crate::send_to_main(Player::cancel_voice_dictation),
+        IslandAction::MoveSearchIdx { delta, len } => {
+            if len > 0 {
+                let cur = st.search_idx.min(len - 1) as isize;
+                st.search_idx = (cur + delta).rem_euclid(len as isize) as usize;
+                tx.animated();
+            }
+        }
+        IslandAction::ExecuteOmni(kind) => {
+            st.search_open = false;
+            st.search = TextEdit::default();
+            st.search_idx = 0;
+            tx.blur();
+            crate::release_audio_overlay_keys();
+            crate::send_to_main(move |s, tx| {
+                omni_search::execute_from_overlay(s, kind, tx);
+                s.sync_audio_overlay();
+            });
+            tx.animated();
         }
         IslandAction::ScrubBegin { x, abs } => {
             st.scrub = Some(crate::island::Scrub::begin(x, abs));
@@ -718,7 +1014,29 @@ fn dispatch_overlay(st: &mut AudioOverlayState, action: IslandAction, tx: &mut T
             st.reset_hover();
             crate::send_to_main(|s, tx| {
                 s.remember_position();
+                s.flush_window_size();
                 tx.quit();
+            });
+        }
+        IslandAction::DropHover(intent) => {
+            if st.drop_intent == intent { return; }
+            st.drop_intent = intent;
+            super::desktop_backdrop::request_refresh(true);
+            tx.animated();
+        }
+        IslandAction::DropFiles(paths, action) => {
+            st.drop_intent = None;
+            st.hover_btn = None;
+            if st.search_open {
+                dispatch_overlay(st, IslandAction::CloseSearch, tx);
+            }
+            tx.animated();
+            crate::send_to_main(move |s, tx| {
+                if s.is_audio_island() {
+                    s.hover_volume(false, tx);
+                    s.open_island_drop(paths, action, tx);
+                    s.sync_audio_overlay();
+                }
             });
         }
         IslandAction::Wheel(e) => crate::send_to_main(move |s, tx| {
@@ -757,14 +1075,16 @@ fn arc_pts(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32, steps: usize)
 
 /// Matte LP vinyl disc with subtle grooves, opposite-quadrant specular sheen arcs, and a center
 /// accent label mark so rotation reads clearly even when a track has no embedded cover art.
-fn minimal_vinyl(size: f32, accent: Color) -> El {
-    let mid = size * 0.5;
+fn minimal_vinyl(size: f32, accent: Color, motion: Option<Curve>) -> El {
+    // Keep one coordinate system during a morph. Switching the view box at
+    // the start of collapse would shrink all radii ahead of the disc.
+    let mid = COVER_EXP * 0.5;
     let ring = |r: f32| [mid - r, mid - r, r * 2., r * 2.];
     let sheen_a = arc_pts(mid, mid, mid * 0.78, -56., -16., 12);
     let sheen_b = arc_pts(mid, mid, mid * 0.78, 124., 164., 12);
     let label_mark = arc_pts(mid, mid, mid * 0.30, -30., 55., 10);
     let grooves = Shape::new()
-        .view_box(size, size)
+        .view_box(COVER_EXP, COVER_EXP)
         .rounded_rect(ring(mid), mid, Color::srgb(0x141519))
         .rounded_rect(ring(mid * 0.86), mid * 0.86, white().alpha(0.035))
         .rounded_rect(ring(mid * 0.66), mid * 0.66, Color::srgb(0x141519))
@@ -775,7 +1095,13 @@ fn minimal_vinyl(size: f32, accent: Color) -> El {
         .stroke_with(label_mark, false, 1.6, LineCap::Round, Color::BLACK.alpha(0.24))
         .rounded_rect(ring(mid * 0.14), mid * 0.14, Color::srgb(0x141519))
         .rounded_rect(ring(mid * 0.06), mid * 0.06, white().alpha(0.32));
-    el().w_full().h_full().child(canvas(grooves).w_full().h_full())
+    let mut c = canvas(grooves).size(size, size);
+    let mut wrap = el().size(size, size);
+    if let Some(curve) = motion {
+        c = c.frame_motion(curve);
+        wrap = wrap.frame_motion(curve);
+    }
+    wrap.child(c)
 }
 
 fn island_btn<S: 'static>(
@@ -800,45 +1126,52 @@ fn island_btn<S: 'static>(
         .press_scale(0.93)
         .press_motion(
             Curve::tween(0.07, Easing::EASE_OUT),
-            Curve::tween(0.18, Easing::ENTER),
+            Curve::Spring(REBOUND),
         )
-        .on_press(move |s: &mut S, tx: &mut Tx| dispatch(s, action, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| dispatch(s, action.clone(), tx))
         .child(content)
 }
 
-/// Continuously rotating circular vinyl record disc used in BOTH resting pill (`30 × 30` inset)
-/// and expanded card (`56 × 56` circle). Clicking toggles playback when collapsed and returns
-/// directly to the main window when expanded.
+/// Album cover art (circular when collapsed, rounded rectangle when expanded — never spinning)
+/// or continuously rotating circular vinyl disc when the track has no embedded cover art.
+/// Clicking toggles playback when collapsed and returns directly to the main window when expanded.
 fn cover_disc<S: 'static>(
     snap: &AudioIslandSnapshot,
     size: f32,
     expanded: bool,
+    motion: Option<Curve>,
     theme: Theme,
     dispatch: impl Fn(&mut S, IslandAction, &mut Tx) + Copy + 'static,
 ) -> El {
     let accent = theme.accent;
-    let radius = size * 0.5;
-    let artwork = if let Some(pixels) = &snap.cover {
-        el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fill)
+    let has_art = snap.cover.is_some() || (snap.album_art_only && snap.surface.is_some());
+    let art_rounded_rect = has_art && expanded;
+    let radius = if art_rounded_rect { 12. } else { size * 0.5 };
+    let mut artwork = if let Some(pixels) = &snap.cover {
+        el().size(size, size).pixels_fit(pixels, SurfaceFit::Fill)
     } else if snap.album_art_only
         && let Some(surface) = &snap.surface
     {
-        el().w_full()
-            .h_full()
+        el().size(size, size)
             .native_surface(surface, SurfaceFit::Fill)
     } else {
-        minimal_vinyl(size, accent)
+        minimal_vinyl(size, accent, motion)
     };
+    if let Some(curve) = motion {
+        artwork = artwork.frame_motion(curve);
+    }
 
-    // Keep the spinning layer keyed consistently across resting <-> expanded so the LP spin
-    // phase never jumps or resets during card bloom/collapse!
+    // Keep the inner layer keyed consistently across resting <-> expanded so morphs never jump.
+    // Rotate ONLY the fallback vinyl disc when no album artwork is present.
     let mut spinner = el()
         .key("audio-disc-spin")
-        .w_full()
-        .h_full()
+        .size(size, size)
         .origin(0.5, 0.5)
         .child(artwork);
-    if snap.playing && theme.motion {
+    if let Some(curve) = motion {
+        spinner = spinner.frame_motion(curve);
+    }
+    if !has_art && snap.playing && theme.motion {
         spinner = spinner.looping(LoopSpec::rotation(12.0));
     }
 
@@ -850,6 +1183,7 @@ fn cover_disc<S: 'static>(
         ("播放  空格", IslandAction::TogglePlay)
     };
 
+    let clip_r = if art_rounded_rect { radius } else { COVER_EXP };
     let mut disc = el()
         .key("audio-island-cover")
         .role("button")
@@ -858,39 +1192,76 @@ fn cover_disc<S: 'static>(
         .focusable(true)
         .focus_ring(1.5, 1., accent)
         .size(size, size)
-        .radius(radius)
-        .clip_rounded(radius)
+        .radius(clip_r)
+        .clip_rounded(clip_r)
         .cursor(Cursor::Pointer)
         .press_scale(0.92)
-        .press_motion(Curve::tween(0.075, Easing::EASE_OUT), Curve::Spring(Spring::new(0.30, 0.16)))
-        .on_press(move |s: &mut S, tx: &mut Tx| dispatch(s, action, tx))
+        .press_motion(Curve::tween(0.075, Easing::EASE_OUT), Curve::Spring(REBOUND))
+        .on_press(move |s: &mut S, tx: &mut Tx| dispatch(s, action.clone(), tx))
         .child(spinner);
+    if art_rounded_rect {
+        disc = disc.continuous_corners();
+    }
 
     if expanded {
-        // Subtle vinyl rim + drop shadow + clean center spindle dot over cover art.
-        disc = disc
-            .border(1., white().alpha(0.24))
-            .shadow(4., 16., Color::BLACK.alpha(0.38))
-            .child(el().absolute(0., 0.).size(size, size).radius(radius)
+        if has_art {
+            // Crisp rounded-square album sleeve with subtle top-left glass reflection.
+            let mut sheen = el()
+                .absolute(0., 0.)
+                .size(size, size)
+                .radius(radius)
+                .continuous_corners()
+                .linear_gradient(
+                    2.35,
+                    [
+                        (0., white().alpha(0.04)),
+                        (0.32, white().alpha(0.14)),
+                        (0.56, white().alpha(0.)),
+                        (1., white().alpha(0.04)),
+                    ],
+                );
+            if let Some(curve) = motion {
+                sheen = sheen.frame_motion(curve);
+            }
+            disc = disc
+                .border(1., white().alpha(0.22))
+                .shadow(4., 16., Color::BLACK.alpha(0.36))
+                .child(sheen);
+        } else {
+            // Subtle vinyl rim + drop shadow for the spinning fallback record disc.
+            let mut gloss = el()
+                .absolute(0., 0.)
+                .size(size, size)
+                .radius(radius)
                 .border(3., Color::BLACK.alpha(0.48))
-                .linear_gradient(2.35, [
-                    (0., white().alpha(0.04)), (0.3, white().alpha(0.15)),
-                    (0.54, white().alpha(0.)), (1., white().alpha(0.05)),
-                ]));
-        if snap.cover.is_some() || snap.surface.is_some() {
-            disc = disc.child(el().absolute(radius - 3., radius - 3.)
-                .size(6., 6.).radius(3.).fill(Color::srgb(0x16161a))
-                .border(1., white().alpha(0.58)));
+                .linear_gradient(
+                    2.35,
+                    [
+                        (0., white().alpha(0.04)),
+                        (0.3, white().alpha(0.15)),
+                        (0.54, white().alpha(0.)),
+                        (1., white().alpha(0.05)),
+                    ],
+                );
+            if let Some(curve) = motion {
+                gloss = gloss.frame_motion(curve);
+            }
+            disc = disc
+                .border(1., white().alpha(0.24))
+                .shadow(4., 16., Color::BLACK.alpha(0.38))
+                .child(gloss);
         }
     } else if !snap.playing && snap.loaded {
-        disc = disc.child(
-            el().absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .center()
-                .fill(Color::BLACK.alpha(0.46))
-                .child(motion_icons::playback_icon(false, white(), 12., theme)),
-        );
+        let mut paused_veil = el()
+            .absolute(0., 0.)
+            .size(size, size)
+            .center()
+            .fill(Color::BLACK.alpha(0.46))
+            .child(motion_icons::playback_icon(false, white(), 12., theme));
+        if let Some(curve) = motion {
+            paused_veil = paused_veil.frame_motion(curve);
+        }
+        disc = disc.child(paused_veil);
     }
     disc
 }
@@ -936,7 +1307,7 @@ fn expanded_width(
     let lyric_needed = snap.lyric.as_ref().map_or(0.0_f32, |(_, line)| {
         EXP_META_LEFT + rune::text::advance(line, featured_text(ct)).ceil() + 6. + EXP_RIGHT_PAD
     });
-    let close_reserve = 38.0_f32;
+    let close_reserve = 70.0_f32;
     let meta_needed = if snap.lyric.is_some() {
         let title_w = rune::text::advance(&snap.title, ct.ty_sub_strong()).ceil();
         let artist_w = snap
@@ -997,6 +1368,25 @@ fn live_capsule<S: 'static>(
     let label_style = ct.ty_body();
 
     match feedback {
+        AudioFeedback::Notice(message) => {
+            let width = (rune::text::advance(message, label_style).ceil() + 2. * pad)
+                .clamp(110., max_pill_w);
+            Some(LiveCapsule {
+                width,
+                height: PILL_H,
+                dx: 0.,
+                dy: 0.,
+                stretching: false,
+                elastic_snap: false,
+                content: live_transition(
+                    el().key("audio-notice").size(width, PILL_H).center().child(
+                        styled_text(message.clone(), label_style).color(white())
+                            .max_w(width - 2. * pad).truncate_fade(),
+                    ),
+                    theme,
+                ),
+            })
+        }
         AudioFeedback::Volume => {
             let stretch = snap.volume_stretch;
             let mag = stretch.abs();
@@ -1013,8 +1403,12 @@ fn live_capsule<S: 'static>(
             };
             let nudge_motion = Curve::Spring(box_spring);
             let liquid = transport::volume_fill(
-                "audio-live-vol-fill", width, PILL_H,
-                if silent { 0. } else { snap.volume }, stretch, theme,
+                "audio-live-vol-fill",
+                width,
+                PILL_H,
+                if silent { 0. } else { snap.volume },
+                stretch,
+                theme,
             );
             let readout = snap.volume_readout();
             let readout_style = if silent { label_style } else { value_style };
@@ -1199,6 +1593,181 @@ fn live_capsule<S: 'static>(
     }
 }
 
+/// Tokenizes a lyric line into per-glyph odometer/reel slots (keeping ASCII pairs compact
+/// only on very long lines so draw calls stay light while preserving the cascading wave).
+fn split_lyric_slots(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().filter(|c| !c.is_control()).collect();
+    if chars.len() <= 44 {
+        return chars.into_iter().map(|c| c.to_string()).collect();
+    }
+    let mut out = Vec::with_capacity(44);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_alphanumeric()
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_alphanumeric()
+        {
+            let mut s = String::with_capacity(2);
+            s.push(c);
+            s.push(chars[i + 1]);
+            out.push(s);
+            i += 2;
+        } else {
+            out.push(c.to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Renders a lyric line with either classic whole-line roll (`LineRoll`) or Token Monitor's
+/// iOS 26.5 `numericText` 4-channel decoupled spring wave (`GlyphReel` — 「逐字轮转」):
+/// - Position (`translateY`): underdamped `ζ = 0.55, T = 0.353s`, `±0.59375 * ink` travel.
+/// - Scale & Opacity: critically damped `ζ = 1.0, T = 0.278s`, `0.50 ↔ 1.0` small-scale bloom.
+/// - Optical Blur: in-place Gaussian sharpen (`ζ = 0.91, T = 0.398s`, `σ = 0.16 * ink`) paired
+///   with velocity-driven vertical `MotionBlur` on the travelling outer slot.
+/// - Spatial Wave Timing: `32ms / em` keyed by horizontal center `x` (capped at `250ms`), so
+///   outgoing and incoming glyphs at the same `x` turn over together in one continuous left-to-right wave.
+#[allow(clippy::too_many_arguments)]
+fn lyric_line_view(
+    prefix: &'static str,
+    idx: usize,
+    line: &str,
+    slot_w: f32,
+    line_h: f32,
+    style: TextStyle,
+    centered: bool,
+    mode: crate::settings::LyricMotion,
+    theme: Theme,
+) -> El {
+    if mode == crate::settings::LyricMotion::GlyphReel && theme.motion {
+        let raw_slots = split_lyric_slots(line);
+        let ellipsis = "…";
+        let ellipsis_w = rune::text::advance(ellipsis, style);
+        let mut laid: Vec<(f32, f32, String)> = Vec::with_capacity(raw_slots.len());
+        let mut cursor_x = 0.0_f32;
+        let mut truncated = false;
+        for slot in raw_slots {
+            let adv = rune::text::advance(&slot, style).max(0.);
+            if cursor_x + adv > slot_w + 0.5 {
+                truncated = true;
+                break;
+            }
+            if !slot.chars().all(|c| c.is_whitespace()) {
+                laid.push((cursor_x, adv, slot));
+            }
+            cursor_x += adv;
+        }
+        if truncated {
+            while let Some((x, _, _)) = laid.last() {
+                if *x + ellipsis_w <= slot_w + 0.5 {
+                    break;
+                }
+                laid.pop();
+            }
+            let ex = laid.last().map_or(0., |(x, w, _)| *x + *w);
+            if ex + ellipsis_w <= slot_w + 0.5 {
+                laid.push((ex, ellipsis_w, ellipsis.to_owned()));
+                cursor_x = ex + ellipsis_w;
+            } else {
+                cursor_x = ex;
+            }
+        }
+        if !laid.is_empty() {
+            let start_x = if centered {
+                ((slot_w - cursor_x) * 0.5).max(0.)
+            } else {
+                0.
+            };
+            let font_px = style.size.max(12.);
+            let ink_px = font_px * 0.72;
+            // Token Monitor `numericText`: travel = 0.59375 * ink, blur = 0.16 * ink.
+            let travel = (0.59375 * ink_px).clamp(5.0, 12.0);
+            let blur_sigma = (0.16 * ink_px).clamp(1.2, 2.4);
+            let pos_spring = Curve::Spring(Spring::from_response(0.353, 0.55));
+            let body_spring = Curve::Spring(Spring::from_response(0.278, 1.0));
+            let blur_enter = Curve::Spring(Spring::from_response(0.398, 0.91));
+            let blur_exit = Curve::Spring(Spring::from_response(0.220, 1.0));
+            let travel_tx = Transition::asymmetric(
+                Transition::offset(0., travel)
+                    .combined(Transition::scale(0.50))
+                    .allow_small_scale(),
+                Transition::offset(0., -travel)
+                    .combined(Transition::scale(0.50))
+                    .allow_small_scale(),
+            );
+            let motion_blur = rune::MotionBlur::auto()
+                .with_shutter_angle(135.0)
+                .with_smooth_shutter(true)
+                .with_max_radius(6.0);
+            // Spatial wave keyed by horizontal center `x` at Token Monitor's 32ms/em pace (250ms cap).
+            let wave_start = laid
+                .first()
+                .map_or(0., |(x, adv, _)| start_x + *x + *adv * 0.5);
+            let use_gaussian = laid.len() <= 24;
+            let mut reel = el()
+                .key(format!("{prefix}-reel"))
+                .label(line.to_owned())
+                .size(slot_w, line_h);
+            for (i, (x, adv, glyph)) in laid.into_iter().enumerate() {
+                let cx = start_x + x + adv * 0.5;
+                let dist = (cx - wave_start).max(0.);
+                let delay = (0.032 * dist / font_px).min(0.250);
+                let text_el = styled_text(glyph, style).color(white());
+                let inner = if use_gaussian {
+                    el().key(format!("{prefix}-{idx}-b{i}"))
+                        .transition(Transition::blur(blur_sigma))
+                        .transition_motion(blur_enter, blur_exit)
+                        .transition_opacity_motion(body_spring, body_spring)
+                        .enter_delay(delay)
+                        .exit_delay(delay)
+                        .child(text_el)
+                } else {
+                    text_el
+                };
+                let cell = row()
+                    .key(format!("{prefix}-{idx}-g{i}"))
+                    .absolute(start_x + x, 0.)
+                    .size(adv.ceil() + 1., line_h)
+                    .center_y()
+                    .origin(0.5, 0.5)
+                    .transition(travel_tx)
+                    .transition_motion(pos_spring, pos_spring)
+                    .transition_opacity_motion(body_spring, body_spring)
+                    .enter_delay(delay)
+                    .exit_delay(delay)
+                    .motion_blur(motion_blur)
+                    .child(inner);
+                reel = reel.child(cell);
+            }
+            return reel;
+        }
+    }
+
+    let mut txt = styled_text(line.to_owned(), style)
+        .color(white())
+        .max_w(slot_w)
+        .truncate_fade();
+    if centered {
+        txt = txt.align(Align::Center);
+    }
+    let mut node = row().key(format!("{prefix}-{idx}")).size(slot_w, line_h);
+    node = if centered { node.center() } else { node.center_y() };
+    node = node.child(txt);
+    if theme.motion {
+        let (scale, spring, exit_s) = if centered {
+            (0.94, Spring::new(0.46, 0.14), 0.24)
+        } else {
+            (0.96, Spring::new(0.42, 0.12), 0.20)
+        };
+        node = node
+            .transition(Transition::roll(Edge::Bottom).combined(Transition::scale(scale)))
+            .transition_motion(Curve::Spring(spring), Curve::tween(exit_s, Easing::EASE_OUT));
+    }
+    node
+}
+
 fn resting_content(
     snap: &AudioIslandSnapshot,
     sw: f32,
@@ -1210,26 +1779,17 @@ fn resting_content(
     let ct = theme.compact_scale();
     let line_h = ct.line_px(20.) + 4.;
     let lyric_node = if let Some((idx, line)) = &snap.lyric {
-        let mut node = row()
-            .key(format!("audio-lyric-{idx}"))
-            .size(slot_w, line_h)
-            .center()
-            .child(
-                styled_text(line.clone(), ct.ty_body())
-                    .color(white())
-                    .align(Align::Center)
-                    .max_w(slot_w)
-                    .truncate_fade(),
-            );
-        if theme.motion {
-            node = node
-                .transition(Transition::roll(Edge::Bottom).combined(Transition::scale(0.94)))
-                .transition_motion(
-                    Curve::Spring(Spring::new(0.46, 0.14)),
-                    Curve::tween(0.24, Easing::EASE_OUT),
-                );
-        }
-        node
+        lyric_line_view(
+            "audio-lyric",
+            *idx,
+            line,
+            slot_w,
+            line_h,
+            ct.ty_body(),
+            true,
+            snap.settings.lyric_motion,
+            theme,
+        )
     } else {
         // Show FULL song title + artist without artificial truncation whenever it fits in `slot_w`.
         let mut inner = row().h(line_h).center().gap(5.);
@@ -1302,6 +1862,8 @@ fn resting_content(
         stage = stage.frame_motion(Curve::Spring(island_spring));
     }
 
+    // Let the lyric node play the user's selected LyricMotion (LineRoll or GlyphReel)
+    // fresh every time the island collapses back to resting!
     let mut resting = el()
         .key("audio-resting-body")
         .size(sw, PILL_H)
@@ -1310,7 +1872,7 @@ fn resting_content(
         resting = resting
             .frame_motion(Curve::Spring(island_spring))
             .transition(Transition::opacity())
-            .transition_motion(Curve::tween(0.16, Easing::ENTER), Curve::linear(0.05));
+            .transition_motion(Curve::tween(0.095, Easing::ENTER), Curve::linear(0.045));
     }
     resting
 }
@@ -1352,24 +1914,25 @@ fn volume_pod<S: 'static>(
     } else {
         Spring::new(0.36, 0.16)
     });
-    let mut pod = el()
-        .key("audio-volume-pod")
-        .absolute(-3. * mag, (row_h - height) * 0.5)
-        .size(width, height)
-        .radius(radius)
-        .clip_rounded(radius)
-        .fill(white().alpha(if open { 0.08 } else { 0.065 }))
-        .border(
-            1.,
-            if open {
-                accent.alpha(0.54 + mag * 0.18)
-            } else {
-                white().alpha(0.10)
-            },
-        )
-        .on_hover_change(move |s: &mut S, over, tx| {
-            dispatch(s, IslandAction::VolumeHover(over), tx);
-        });
+    let pod_motion = theme.motion.then_some(curve);
+    let mut pod = transport::style_volume_pod(
+        el().key("audio-volume-pod")
+            .absolute(-3. * mag, (row_h - height) * 0.5)
+            .size(width, height)
+            .radius(radius)
+            .clip_rounded(radius),
+        "audio-volume-pod-glass",
+        width,
+        height,
+        open,
+        mag,
+        accent,
+        pod_motion,
+        theme,
+    )
+    .on_hover_change(move |s: &mut S, over, tx| {
+        dispatch(s, IslandAction::VolumeHover(over), tx);
+    });
     if open {
         let liquid = transport::volume_fill(
             "audio-exp-vol-fill",
@@ -1460,7 +2023,9 @@ fn expanded_card<S: 'static>(
     let pad_x = 16.0_f32;
     let top_y = 14.0_f32;
     let close_sz = 28.0_f32;
+    let top_gap = 4.0_f32;
     let close_x = sw - pad_x - close_sz;
+    let search_x = close_x - top_gap - close_sz;
 
     let plated = |btn: El, idx: usize| {
         btn.hover(Color::TRANSPARENT)
@@ -1471,7 +2036,19 @@ fn expanded_card<S: 'static>(
             })
     };
 
-    // Indices for the shared hover plate: 1=close, 3=prev, 4=next, 5=order.
+    // Indices for the shared hover plate: 1=close, 2=search, 3=prev, 4=next, 5=order.
+    let search_btn = plated(
+        island_btn(
+            "audio-search",
+            "一切皆可搜",
+            icon(&SEARCH, 13.5).color(white().alpha(0.76)),
+            IslandAction::ToggleSearch,
+            dispatch,
+        )
+        .size(close_sz, close_sz)
+        .radius(close_sz * 0.5),
+        2,
+    );
     let close_btn = plated(
         island_btn(
             "audio-close",
@@ -1511,10 +2088,14 @@ fn expanded_card<S: 'static>(
     // 1. Right of spinning 56x56 circular vinyl disc:
     //    - When synced lyrics are active: Row 1 = compact `Title · Artist`, Row 2 = live Apple Music rolling lyric!
     //    - During intro / no lyrics: Row 1 = primary `Title`, Row 2 = `Artist · Album` (deduplicated).
-    let row1_w = (close_x - EXP_META_LEFT - badge_reserve - 8.).max(72.);
+    let row1_w = (search_x - EXP_META_LEFT - badge_reserve - 8.).max(72.);
     let row2_w = (sw - EXP_META_LEFT - EXP_RIGHT_PAD).max(80.);
 
-    let header_block = if let Some((idx, line)) = &snap.lyric {
+    let notice = match &snap.feedback {
+        Some(AudioFeedback::Notice(message)) => Some(message),
+        _ => None,
+    };
+    let header_block = if let Some((idx, line)) = &snap.lyric && notice.is_none() {
         let mut meta_row = row()
             .key("audio-exp-meta")
             .absolute(EXP_META_LEFT, top_y + 2.)
@@ -1534,21 +2115,18 @@ fn expanded_card<S: 'static>(
                     .child(styled_text(artist_txt, ct.ty_sub()).color(white().alpha(0.48)));
             } else {
                 let avail = (row1_w - 6.).max(40.);
-                let aw = a_full.min(avail * 0.42).max(32.);
-                let tw = (avail - aw).max(32.);
-                meta_row = meta_row
-                    .child(
-                        styled_text(snap.title.clone(), ct.ty_sub_strong())
-                            .color(white().alpha(0.76))
-                            .max_w(tw)
-                            .truncate_fade(),
-                    )
-                    .child(
-                        styled_text(artist_txt, ct.ty_sub())
-                            .color(white().alpha(0.48))
-                            .max_w(aw)
-                            .truncate_fade(),
-                    );
+                let (tw, aw) = transport::split_title_artist_width(t_full, a_full, avail, 32.);
+                let mut title_el =
+                    styled_text(snap.title.clone(), ct.ty_sub_strong()).color(white().alpha(0.76));
+                if t_full > tw + 0.5 {
+                    title_el = title_el.max_w(tw).truncate_fade();
+                }
+                let mut artist_el =
+                    styled_text(artist_txt, ct.ty_sub()).color(white().alpha(0.48));
+                if a_full > aw + 0.5 {
+                    artist_el = artist_el.max_w(aw).truncate_fade();
+                }
+                meta_row = meta_row.child(title_el).child(artist_el);
             }
         } else {
             meta_row = meta_row.child(
@@ -1560,24 +2138,17 @@ fn expanded_card<S: 'static>(
         }
 
         let line_h = ct.line_px(20.) + 6.;
-        let mut lyric_el = row()
-            .key(format!("audio-exp-lyric-{idx}"))
-            .size(row2_w, line_h)
-            .center_y()
-            .child(
-                styled_text(line.clone(), featured_text(ct))
-                    .color(white())
-                    .max_w(row2_w)
-                    .truncate_fade(),
-            );
-        if theme.motion {
-            lyric_el = lyric_el
-                .transition(Transition::roll(Edge::Bottom).combined(Transition::opacity()))
-                .transition_motion(
-                    Curve::Spring(Spring::new(0.46, 0.14)),
-                    Curve::tween(0.24, Easing::EASE_OUT),
-                );
-        }
+        let lyric_el = lyric_line_view(
+            "audio-exp-lyric",
+            *idx,
+            line,
+            row2_w,
+            line_h,
+            featured_text(ct),
+            false,
+            snap.settings.lyric_motion,
+            theme,
+        );
         let mut lyric_stage = el()
             .key("audio-exp-lyric-stage")
             .absolute(EXP_META_LEFT, top_y + 24.)
@@ -1605,10 +2176,10 @@ fn expanded_card<S: 'static>(
                     .max_w(row1_w)
                     .truncate_fade(),
             );
-        if let Some(sub) = snap.subtitle_line() {
+        if let Some(sub) = notice.cloned().or_else(|| snap.subtitle_line()) {
             meta = meta.child(
                 styled_text(sub, ct.ty_sub())
-                    .color(white().alpha(0.60))
+                    .color(if notice.is_some() { accent } else { white().alpha(0.60) })
                     .max_w(row2_w)
                     .truncate_fade(),
             );
@@ -1616,36 +2187,42 @@ fn expanded_card<S: 'static>(
         el().size(sw, top_y + COVER_EXP).child(meta)
     };
 
+    let top_actions_w = badge_reserve + close_sz + top_gap + close_sz;
     let mut top_right = el()
         .key("audio-exp-top-actions")
-        .absolute(close_x - badge_reserve, top_y - 2.)
-        .size(close_sz + badge_reserve, close_sz)
+        .absolute(search_x - badge_reserve, top_y - 2.)
+        .size(top_actions_w, close_sz)
         .on_hover_change(move |s: &mut S, over, tx| {
             if !over {
                 dispatch(s, IslandAction::ButtonHover(None), tx);
             }
         });
-    if hover_btn == Some(1) {
+    if let Some(hx) = match hover_btn {
+        Some(2) => Some(badge_reserve),
+        Some(1) => Some(badge_reserve + close_sz + top_gap),
+        _ => None,
+    } {
         top_right = top_right.child(sliding_plate(
             "audio-top-hover",
-            [badge_reserve, 0., close_sz, close_sz],
+            [hx, 0., close_sz, close_sz],
             close_sz * 0.5,
             white().alpha(0.13),
             theme,
         ));
     }
     let mut top_right_row = row()
-        .size(close_sz + badge_reserve, close_sz)
+        .size(top_actions_w, close_sz)
         .center_y()
         .justify_end()
-        .gap(6.);
+        .gap(top_gap);
     if let Some((chip, _)) = order_badge {
         top_right_row = top_right_row.child(chip);
     }
-    top_right = top_right.child(top_right_row.child(close_btn));
+    top_right = top_right.child(top_right_row.child(search_btn).child(close_btn));
 
-    // Keep the scrub rail mounted during all volume interactions.
-    let timeline_y = (top_y + COVER_EXP + 12.).min(sh - 68.);
+    // Keep the scrub rail anchored to EXP_H so opening inline search expands smoothly downward!
+    let base_h = EXP_H.min(sh);
+    let timeline_y = (top_y + COVER_EXP + 12.).min(base_h - 68.);
     let timeline_w = (sw - pad_x * 2.).max(140.);
     let middle_row = {
         let cur = scrub.map_or(snap.time, |sc| sc.time);
@@ -1666,6 +2243,45 @@ fn expanded_card<S: 'static>(
         let span = (track_w - knob).max(1.);
         let knob_x = span * ratio;
         let x_to_time = move |x: f32| ((x - knob * 0.5) / span).clamp(0., 1.) as f64 * dur;
+
+        let scrub_thumb = if scrub.is_some() && theme.glass {
+            let lens_w = 24.0_f32;
+            let lens_h = 15.0_f32;
+            let cx = knob_x + knob * 0.5;
+            let lx = (cx - lens_w * 0.5).clamp(0., (track_w - lens_w).max(0.));
+            let ly = 11. - lens_h * 0.5;
+            let mut drop_el = el()
+                .key("audio-seek-lens-droplet")
+                .size(lens_w, lens_h)
+                .absolute(lx, ly)
+                .radius(lens_h * 0.5)
+                .shadow(3., 10., Color::BLACK.alpha(0.34))
+                .child(transport::liquid_glass_layer(
+                    lens_w,
+                    lens_h,
+                    lens_h * 0.5,
+                    transport::GlassMode::LensDroplet,
+                    None,
+                    theme,
+                    None,
+                ));
+            if theme.motion {
+                drop_el = drop_el
+                    .transition(Transition::scale(0.65).combined(Transition::opacity()))
+                    .transition_motion(
+                        Curve::Spring(Spring::new(0.24, 0.22)),
+                        Curve::tween(0.10, Easing::EASE_OUT),
+                    );
+            }
+            drop_el
+        } else {
+            el().size(knob, knob)
+                .absolute(knob_x, 11. - knob * 0.5)
+                .radius(knob * 0.5)
+                .fill(white())
+                .group_opacity(if scrub.is_some() { 1. } else { 0. }, 1.)
+                .shadow(1., 5., Color::BLACK.alpha(0.32))
+        };
 
         let scrub_rail = el()
             .key("audio-scrub")
@@ -1728,14 +2344,7 @@ fn expanded_card<S: 'static>(
                     .radius(2.)
                     .fill(accent),
             )
-            .child(
-                el().size(knob, knob)
-                    .absolute(knob_x, 11. - knob * 0.5)
-                    .radius(knob * 0.5)
-                    .fill(white())
-                    .group_opacity(if scrub.is_some() { 1. } else { 0. }, 1.)
-                    .shadow(1., 5., Color::BLACK.alpha(0.32)),
-            );
+            .child(scrub_thumb);
 
         row()
             .key("audio-exp-timeline")
@@ -1779,7 +2388,7 @@ fn expanded_card<S: 'static>(
         )
     };
 
-    let controls_y = (sh - 52.).max(timeline_y + 22.);
+    let controls_y = (base_h - 52.).max(timeline_y + 22.);
     let controls_w = (sw - pad_x * 2.).max(200.);
     let side_btn = 32.0_f32;
     let prev_w = 34.0_f32;
@@ -1918,6 +2527,8 @@ fn expanded_card<S: 'static>(
         .child(next_btn)
         .child(order_btn);
 
+    // Keep header_block without `mount_whole()` so the expanded lyric replays the
+    // selected LyricMotion (LineRoll or GlyphReel) on every expand transition!
     let mut body = el()
         .key("audio-hover-body")
         .size(sw, sh)
@@ -1925,16 +2536,438 @@ fn expanded_card<S: 'static>(
         .child(top_right)
         .child(middle_row)
         .child(controls);
+
     if theme.motion {
         body = body
             .frame_motion(Curve::Spring(island_spring))
-            .transition(Transition::offset(0., 5.).combined(Transition::opacity()))
-            .transition_motion(Curve::tween(0.20, Easing::ENTER), Curve::linear(0.075))
-            .enter_delay(0.045);
+            .transition(Transition::offset(0., -7.).combined(Transition::opacity()))
+            .transition_motion(Curve::Spring(REBOUND), Curve::linear(0.045))
+            .transition_opacity_motion(Curve::tween(0.11, Easing::ENTER), Curve::linear(0.045))
+            .enter_delay(0.022);
     } else {
         body = body.transition(Transition::none()).mount_whole();
     }
     body
+}
+
+const SEARCH_BAR_H: f32 = 50.;
+
+/// Morphs the ENTIRE Desktop Music Island into a pure Search Island while preserving the exact
+/// same `DesktopNotch` Siri Liquid Glass shell and iridescent flow rim.
+#[allow(clippy::too_many_arguments)]
+fn search_island_body<S: 'static>(
+    snap: &AudioIslandSnapshot,
+    sw: f32,
+    sh: f32,
+    search_edit: &TextEdit,
+    search_idx: usize,
+    search_hits: &[omni_search::OmniHit],
+    edit_search: fn(&mut S) -> &mut TextEdit,
+    on_search_change: fn(&mut S, &mut Tx),
+    island_spring: Spring,
+    theme: Theme,
+    dispatch: impl Fn(&mut S, IslandAction, &mut Tx) + Copy + 'static,
+) -> El {
+    let ct = theme.compact_scale();
+    let accent = theme.accent;
+    let clear = !snap.voice_wave.busy() && !search_edit.text.is_empty();
+    let searching = !snap.voice_wave.busy() && !search_edit.text.trim().is_empty();
+    let pad_l = 18.0_f32;
+    let pad_r = 12.0_f32;
+    let btn_sz = 28.0_f32;
+    let clear_sz = 22.0_f32;
+    let voice = snap.voice_wave.for_motion(theme.motion);
+    let gap = 10.;
+    let search_w = sw - pad_r - btn_sz - gap;
+    let voice_w = if snap.voice_enabled {
+        voice.button_width(btn_sz, 92.0)
+    } else {
+        0.
+    };
+    let input_opacity = if clear { voice.text_opacity() } else { 1.0 };
+    let placeholder = if voice.recording() {
+        "正在聆听，说完自动结束…"
+    } else if voice.transcribing() {
+        "正在识别语音…"
+    } else {
+        "搜索歌曲、视频、列表、设置或粘贴链接…"
+    };
+    let clamped_idx = if search_hits.is_empty() {
+        0
+    } else {
+        search_idx.min(search_hits.len() - 1)
+    };
+    let hit_len = search_hits.len();
+    let selected_kind = search_hits.get(clamped_idx).map(|h| h.kind.clone());
+    let trailing = if clear { clear_sz + gap } else { 0. }
+        + if snap.voice_enabled { voice_w + gap } else { 0. };
+    let input_w = (search_w - pad_l - 16. - gap - trailing).max(32.);
+    let input = text_input(search_edit, ct.ty_body())
+        .opacity(input_opacity)
+        .disabled(voice.busy())
+        .key("audio-island-search")
+        .label("一切皆可搜")
+        .single_line()
+        .animate_edit_layout()
+        .size(input_w, 28.)
+        .align_y(Align::Center)
+        .color(white())
+        .placeholder(
+            placeholder,
+            if voice.visible() {
+                accent.alpha(0.86)
+            } else {
+                white().alpha(0.48)
+            },
+        )
+        .caret(accent, accent.alpha(0.28))
+        .on_edit(edit_search)
+        .on_input_change(move |s: &mut S, tx: &mut Tx| on_search_change(s, tx))
+        .on_input_key(move |s: &mut S, e: &rune::KeyEvent, tx: &mut Tx| match e.key {
+            rune::Key::Down if hit_len > 0 => {
+                dispatch(s, IslandAction::MoveSearchIdx { delta: 1, len: hit_len }, tx);
+                true
+            }
+            rune::Key::Up if hit_len > 0 => {
+                dispatch(s, IslandAction::MoveSearchIdx { delta: -1, len: hit_len }, tx);
+                true
+            }
+            rune::Key::Escape => {
+                if !edit_search(s).text.is_empty() {
+                    dispatch(s, IslandAction::ClearSearch, tx);
+                } else {
+                    dispatch(s, IslandAction::CloseSearch, tx);
+                }
+                true
+            }
+            _ => false,
+        })
+        .on_submit(move |s: &mut S, tx: &mut Tx| {
+            if let Some(kind) = selected_kind.clone() {
+                dispatch(s, IslandAction::ExecuteOmni(kind), tx);
+            }
+        });
+
+    let mut top_bar = row()
+        .key("audio-island-search-box")
+        .absolute(0., 0.)
+        .size(sw, SEARCH_BAR_H)
+        .pl(pad_l)
+        .pr(pad_r)
+        .gap(gap)
+        .center_y()
+        .on_background_press(move |_: &mut S, tx: &mut Tx| {
+            if !voice.busy() {
+                tx.focus_when_shown("audio-island-search", false);
+            }
+        })
+        .child(icon(&SEARCH, 16.)
+            .color(if clear || voice.visible() { accent } else { white().alpha(0.72) }))
+        .child(input);
+
+    if clear {
+        top_bar = top_bar.child(
+            island_btn(
+                "audio-island-search-clear",
+                "清除搜索",
+                icon(&CLOSE, 10.).color(white().alpha(0.78)),
+                IslandAction::ClearSearch,
+                dispatch,
+            )
+            .size(clear_sz, clear_sz)
+            .opacity(input_opacity)
+            .disabled(voice.busy())
+            .radius(clear_sz * 0.5)
+            .fill(white().alpha(0.10)),
+        );
+    }
+
+    if snap.voice_enabled {
+        top_bar = top_bar.child(
+            island_btn(
+                "audio-island-voice",
+                voice.label(snap.voice_ready),
+                voice.pill_content(
+                    voice_w,
+                    btn_sz,
+                    16.,
+                    26.,
+                    white().alpha(0.80),
+                    accent,
+                    false,
+                    theme.motion,
+                ),
+                IslandAction::ToggleVoice,
+                dispatch,
+            )
+            .size(voice_w, btn_sz)
+            .radius(btn_sz * 0.5)
+            .hover(if voice.visible() { Color::TRANSPARENT } else { white().alpha(0.10) })
+            .press(Color::TRANSPARENT),
+        );
+    }
+
+    if voice.busy() {
+        top_bar = top_bar.on_escape(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, IslandAction::CancelVoice, tx);
+        });
+    }
+    top_bar = top_bar.child(
+        island_btn(
+            "audio-search-close",
+            if voice.busy() { "取消听写并返回音乐岛" } else { "返回音乐岛  Esc" },
+            icon(if voice.visible() { &RETURN } else { &CLOSE }, 13.).color(white().alpha(0.78)),
+            IslandAction::CloseSearch,
+            dispatch,
+        )
+        .size(btn_sz, btn_sz)
+        .radius(btn_sz * 0.5),
+    );
+    if theme.motion {
+        top_bar = top_bar.frame_motion(Curve::Spring(island_spring));
+    }
+
+    let mut body = el()
+        .key("audio-search-island-body")
+        .size(sw, sh)
+        .on_background_press(|_: &mut S, tx: &mut Tx| {
+            tx.focus_when_shown("audio-island-search", false);
+        });
+
+    let list_area_h = (sh - SEARCH_BAR_H).max(0.);
+    if searching && list_area_h >= 34. {
+        let pad_x = 12.0_f32;
+        let inner_w = (sw - pad_x * 2.).max(180.);
+
+        let results_el = if search_hits.is_empty() {
+            el().key("audio-island-search-empty")
+                .size(inner_w, (list_area_h - 8.).max(28.))
+                .center()
+                .child(
+                    styled_text("没有匹配的结果", ct.ty_caption()).color(white().alpha(0.56)),
+                )
+        } else {
+            let row_h = 40.0_f32;
+            let rows: Vec<El> = search_hits
+                .iter()
+                .enumerate()
+                .map(|(i, hit)| {
+                    let selected = i == clamped_idx;
+                    let kind = hit.kind.clone();
+                    let badge_w =
+                        (rune::text::advance(hit.badge, ct.ty_caption()).ceil() + 12.).max(36.);
+                    let txt_w = (inner_w - badge_w - 28.).max(80.);
+                    row()
+                        .key(format!("audio-omni-hit-{i}"))
+                        .role("button")
+                        .label(&hit.title)
+                        .focusable(true)
+                        .focus_ring(1.5, 0., accent)
+                        .size(inner_w, row_h)
+                        .px(10.)
+                        .gap(8.)
+                        .center_y()
+                        .justify_between()
+                        .radius(12.)
+                        .cursor(Cursor::Pointer)
+                        .fill(if selected {
+                            accent.alpha(0.20)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(white().alpha(0.11))
+                        .press(white().alpha(0.18))
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, IslandAction::ExecuteOmni(kind.clone()), tx);
+                        })
+                        .child(
+                            col()
+                                .w(txt_w)
+                                .gap(1.)
+                                .child(
+                                    styled_text(hit.title.clone(), ct.ty_sub_strong())
+                                        .color(if selected { accent } else { white() })
+                                        .max_w(txt_w)
+                                        .truncate_middle(),
+                                )
+                                .child(
+                                    styled_text(hit.subtitle.clone(), ct.ty_caption())
+                                        .color(white().alpha(0.56))
+                                        .max_w(txt_w)
+                                        .truncate_fade(),
+                                ),
+                        )
+                        .child(
+                            el().size(badge_w, 19.)
+                                .radius(9.5)
+                                .center()
+                                .fill(white().alpha(if selected { 0.16 } else { 0.08 }))
+                                .child(styled_text(hit.badge, ct.ty_caption()).color(if selected {
+                                    accent
+                                } else {
+                                    white().alpha(0.68)
+                                })),
+                        )
+                })
+                .collect();
+            col()
+                .key("audio-island-search-results")
+                .size(inner_w, (list_area_h - 12.).max(32.))
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(8.)
+                .child(col().w(inner_w).children(rows))
+        };
+
+        let mut panel = el()
+            .key("audio-island-search-panel")
+            .absolute(pad_x, SEARCH_BAR_H + 6.)
+            .size(inner_w, (list_area_h - 10.).max(30.))
+            .origin(0.5, 0.0)
+            .child(results_el);
+        if theme.motion {
+            panel = panel
+                .frame_motion(Curve::Spring(island_spring))
+                .transition(Transition::offset(0., -10.).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::Spring(Spring::new(0.32, 0.12)),
+                    Curve::tween(0.10, Easing::EASE_OUT),
+                );
+        }
+        body = body.child(panel);
+    }
+
+    body = body.child(top_bar);
+    if snap.voice_enabled
+        && let Some(rim) =
+            voice.rim_layer(sw, SEARCH_BAR_H, 25., search_w - voice_w * 0.5, accent, false, theme.motion)
+    {
+        body = body.child(rim);
+    }
+
+    if theme.motion {
+        body = body
+            .frame_motion(Curve::Spring(island_spring))
+            .transition(Transition::scale(0.96).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::Spring(REBOUND),
+                Curve::tween(0.10, Easing::EASE_OUT),
+            );
+    } else {
+        body = body.transition(Transition::none()).mount_whole();
+    }
+    body
+}
+
+fn drop_action(tx: &Tx, paths: &[std::path::PathBuf]) -> IslandDrop {
+    if matches!(paths, [path] if crate::is_lrc(path) && !path.is_dir()) {
+        return IslandDrop::Lyrics;
+    }
+    if tx.drop_point().is_some_and(|p| p.x > p.w * 0.5) {
+        IslandDrop::Queue
+    } else {
+        IslandDrop::Play
+    }
+}
+
+fn media_drop_target<S: 'static>(
+    surface: El,
+    dispatch: impl Fn(&mut S, IslandAction, &mut Tx) + Copy + 'static,
+) -> El {
+    surface
+        .accepts_drag(|_: &S, paths| {
+            matches!(paths, [path] if crate::is_lrc(path) && path.is_file())
+                || (!paths.is_empty() && paths.iter().all(|p| crate::library::is_media(p) || p.is_dir()))
+        })
+        .on_drop_hover(move |s: &mut S, over, tx| {
+            let action = over.then(|| drop_action(tx, tx.drag_paths().unwrap_or_default()));
+            dispatch(s, IslandAction::DropHover(action), tx);
+        })
+        .on_drop_move(move |s: &mut S, _, tx| {
+            if let Some(paths) = tx.drag_paths() {
+                dispatch(s, IslandAction::DropHover(Some(drop_action(tx, paths))), tx);
+            }
+        })
+        .on_drop_rejected_hover(move |s: &mut S, over, tx| {
+            dispatch(s, IslandAction::DropHover(over.then_some(IslandDrop::Unsupported)), tx);
+        })
+        .on_drop_files(move |s: &mut S, files, tx| {
+            let action = drop_action(tx, files);
+            dispatch(s, IslandAction::DropFiles(files.to_vec(), action), tx);
+        })
+}
+
+pub(super) fn player_drop_target(surface: El) -> El {
+    media_drop_target(surface, dispatch_player)
+}
+
+pub(super) fn drop_hint(action: IslandDrop, width: f32, height: f32, theme: Theme) -> El {
+    let ct = theme.compact_scale();
+    let mut hint = el().key("audio-drop-hint").size(width, height).center();
+    if matches!(action, IslandDrop::Play | IslandDrop::Queue) {
+        let half = width * 0.5;
+        let pad = (height * 0.10).clamp(3., 5.);
+        let plate_h = (height - pad * 2.).max(24.);
+        let plate_w = (half - pad * 2.).max(40.);
+        let selected = if action == IslandDrop::Queue { half } else { 0. };
+        hint = hint
+            .child(
+                sliding_plate(
+                    "audio-drop-light",
+                    [selected + pad, (height - plate_h) * 0.5, plate_w, plate_h],
+                    plate_h * 0.5,
+                    theme.accent.alpha(0.24),
+                    theme,
+                )
+                .border(1., theme.accent.alpha(0.40)),
+            )
+            .child(
+                el().key("audio-drop-divider")
+                    .absolute(half - 0.5, height * 0.27)
+                    .size(1., height * 0.46)
+                    .radius(0.5)
+                    .fill(white().alpha(0.14)),
+            );
+        for (x, key, glyph, label) in [
+            (0., "audio-drop-play", &OPEN_MEDIA, "立即播放"),
+            (half, "audio-drop-queue", &QUEUE, "加入队列"),
+        ] {
+            let active = selected == x;
+            let icon_tint = if active { theme.accent } else { white().alpha(0.58) };
+            let text_tint = if active { white() } else { white().alpha(0.68) };
+            hint = hint.child(
+                row()
+                    .key(key)
+                    .label(label)
+                    .absolute(x, 0.)
+                    .size(half, height)
+                    .center()
+                    .gap(7.)
+                    .child(icon(glyph, 15.5).color(icon_tint))
+                    .child(styled_text(label, ct.ty_sub_strong()).color(text_tint)),
+            );
+        }
+    } else if action == IslandDrop::Lyrics {
+        let label = "松开载入歌词";
+        hint = hint.label(label).child(
+            row()
+                .center()
+                .gap(7.)
+                .child(icon(&LYRICS, 15.5).color(theme.accent))
+                .child(styled_text(label, ct.ty_sub_strong()).color(white())),
+        );
+    } else {
+        let label = "请拖入媒体、文件夹或 LRC";
+        hint = hint
+            .label(label)
+            .child(styled_text(label, ct.ty_sub()).color(white().alpha(0.76)));
+    }
+    if theme.motion {
+        hint = hint
+            .frame_motion(Curve::Spring(REBOUND))
+            .transition(Transition::scale(0.92).combined(Transition::opacity()))
+            .transition_motion(Curve::Spring(REBOUND), Curve::linear(0.06));
+    }
+    hint
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1945,6 +2978,12 @@ fn render_capsule<S: 'static>(
     hover_btn: Option<usize>,
     scrub: Option<crate::island::Scrub>,
     anchor: DockAnchor,
+    drop_intent: Option<IslandDrop>,
+    search_open: bool,
+    search_edit: &TextEdit,
+    search_idx: usize,
+    edit_search: fn(&mut S) -> &mut TextEdit,
+    on_search_change: fn(&mut S, &mut Tx),
     w: f32,
     h: f32,
     theme: Theme,
@@ -1956,17 +2995,40 @@ fn render_capsule<S: 'static>(
     let max_card_h = (h - MARGIN_TOP - MARGIN_BOTTOM).max(112.);
     let (rest_w, text_left, slot_w) = resting_metrics(snap, theme, max_pill_w);
 
-    // Stay rock-solid expanded when hovered or scrubbing: clicking Order / Mute / Track or
-    // scrolling volume inside the expanded card NEVER collapses the island back to a pill!
-    let show_expanded = hovered || scrub.is_some() || snap.volume_dragging;
-    let live = if show_expanded {
+    let search_hits = if search_open && !snap.voice_wave.busy() && !search_edit.text.trim().is_empty() {
+        omni_search::query_catalog(&snap.search_catalog, &search_edit.text)
+    } else {
+        Vec::new()
+    };
+
+    // Dragging media over the island morphs the entire capsule into a clean, compact
+    // Liquid Glass drop pill containing only the two drop zones (Play / Queue) or lyrics hint.
+    let show_drop = drop_intent.is_some();
+    // Stay rock-solid expanded when hovered, searching, or scrubbing!
+    let show_expanded =
+        !show_drop && (hovered || search_open || scrub.is_some() || snap.volume_dragging);
+    let live = if show_drop || show_expanded {
         None
     } else {
         live_capsule(snap, theme, max_pill_w, dispatch)
     };
     let showing_live = live.is_some();
 
-    let (sw, sh, dx, dy, stretching, elastic_snap) = if let Some(act) = &live {
+    let (mut sw, sh, dx, dy, stretching, elastic_snap) = if let Some(intent) = drop_intent {
+        let min_w = match intent {
+            IslandDrop::Play | IslandDrop::Queue => 304.0_f32,
+            IslandDrop::Lyrics => 210.0_f32,
+            IslandDrop::Unsupported => 256.0_f32,
+        };
+        (
+            rest_w.max(min_w).min(max_card_w),
+            DROP_PILL_H,
+            0.,
+            0.,
+            false,
+            false,
+        )
+    } else if let Some(act) = &live {
         (
             act.width.min(max_pill_w),
             act.height.min(PILL_H),
@@ -1975,6 +3037,17 @@ fn render_capsule<S: 'static>(
             act.stretching,
             act.elastic_snap,
         )
+    } else if search_open {
+        let searching = !snap.voice_wave.busy() && !search_edit.text.trim().is_empty();
+        let ew = if searching { 448.0_f32 } else { 420.0_f32 }.min(max_card_w);
+        let eh = if !searching {
+            SEARCH_BAR_H
+        } else if search_hits.is_empty() {
+            SEARCH_BAR_H + 46.
+        } else {
+            (SEARCH_BAR_H + search_hits.len().min(5) as f32 * 40. + 16.).min(max_card_h)
+        };
+        (ew, eh, 0., 0., false, false)
     } else if show_expanded {
         let ew = expanded_width(snap, hover_anchor_w, theme, max_card_w);
         let eh = EXP_H.min(max_card_h);
@@ -1983,30 +3056,60 @@ fn render_capsule<S: 'static>(
         (rest_w, PILL_H, 0., 0., false, false)
     };
 
+    if !show_drop && theme.motion && show_expanded && !search_open && scrub.is_none() && !snap.volume_dragging {
+        sw = (sw + 10. * snap.track_impulse.abs()).min(max_card_w);
+    }
     let (sx, sy) = anchored_origin(w, h, sw, sh, anchor, dx, dy);
-
-    let island_spring = if stretching {
+    let island_spring = if show_drop || elastic_snap {
+        REBOUND
+    } else if stretching {
         Spring::new(0.14, 0.0)
-    } else if elastic_snap {
-        Spring::new(0.40, 0.30)
     } else if showing_live {
-        Spring::new(0.32, 0.16)
+        Spring::new(0.32, 0.30)
     } else if show_expanded {
-        Spring::new(0.38, 0.12)
+        EXPAND
     } else {
-        Spring::new(0.36, 0.10)
+        COLLAPSE
     };
 
-    let content = if let Some(act) = live {
+    let content = if let Some(intent) = drop_intent {
+        drop_hint(intent, sw, sh, theme)
+    } else if let Some(act) = live {
         act.content
+    } else if search_open {
+        search_island_body(
+            snap,
+            sw,
+            sh,
+            search_edit,
+            search_idx,
+            &search_hits,
+            edit_search,
+            on_search_change,
+            island_spring,
+            theme,
+            dispatch,
+        )
     } else if show_expanded {
-        expanded_card(snap, scrub, sw, sh, hover_btn, island_spring, theme, dispatch)
+        expanded_card(
+            snap,
+            scrub,
+            sw,
+            sh,
+            hover_btn,
+            island_spring,
+            theme,
+            dispatch,
+        )
     } else {
         resting_content(snap, sw, text_left, slot_w, island_spring, theme)
     };
 
-    let radius = if show_expanded { 28. } else { sh * 0.5 };
-    let mut surface = transport::glass(theme)
+    // Constant 26pt radius across both collapsed 40pt pill (`min(26, 20) == 20pt` exact
+    // semicircle!) and expanded 158pt card (`26pt`), keeping `surface`, `audio-content-clip`,
+    // and `glisse_glass.wgsl` 100% locked in geometry on every intermediate morph frame.
+    let radius = 26.;
+    let mut surface = transport::desktop_glass(theme, show_expanded)
         .key("audio-island-surface")
         .role("region")
         .label("灵动音乐岛")
@@ -2014,7 +3117,6 @@ fn render_capsule<S: 'static>(
         .absolute(sx, sy)
         .size(sw, sh)
         .radius(radius)
-        .clip_rounded(radius)
         .on_hover_change(move |s: &mut S, over, tx| {
             dispatch(
                 s,
@@ -2050,23 +3152,37 @@ fn render_capsule<S: 'static>(
                 }
             }
         });
-    surface = if showing_live {
-        surface.border(1.5, accent.alpha(if stretching { 0.74 } else { 0.56 }))
-    } else {
-        surface.child(snap.light.rim(theme).key("music-rim"))
-    };
-    surface = surface.child(content);
-    if show_expanded {
-        surface = surface.continuous_corners();
+    let rim_motion = theme.motion.then_some(Curve::Spring(island_spring));
+    if showing_live && drop_intent.is_none() {
+        surface = surface.border(1.5, accent.alpha(if stretching { 0.74 } else { 0.56 }));
     }
-    if !showing_live {
+    surface = surface.child(
+        transport::liquid_glass_layer(
+            sw,
+            sh,
+            radius,
+            transport::GlassMode::DesktopNotch,
+            rim_motion,
+            theme,
+            (!showing_live).then_some(snap.light),
+        )
+        .key("music-rim"),
+    );
+    let mut clipped_inner = el()
+        .key("audio-content-clip")
+        .absolute(0., 0.)
+        .size(sw, sh)
+        .radius(radius)
+        .clip_rounded(radius)
+        .child(content);
+    if !show_drop && !showing_live && !search_open {
         // Inset the disc inside the left semicircle without moving the lyric stage.
         let (cover_sz, cover_x, cover_y) = if show_expanded {
             (COVER_EXP, 16., 14.)
         } else {
             (COVER_REST, COVER_INSET, COVER_INSET)
         };
-        let mut cover = cover_disc(snap, cover_sz, show_expanded, theme, dispatch)
+        let mut cover = cover_disc(snap, cover_sz, show_expanded, rim_motion, theme, dispatch)
             .absolute(cover_x, cover_y);
         if theme.motion {
             cover = cover
@@ -2074,48 +3190,39 @@ fn render_capsule<S: 'static>(
                 .transition(Transition::scale(0.86).combined(Transition::opacity()))
                 .transition_motion(Curve::Spring(Spring::new(0.28, 0.20)), Curve::linear(0.05));
         }
-        surface = surface.child(cover);
+        clipped_inner = clipped_inner.child(cover);
     }
+    if let Some(curve) = rim_motion {
+        clipped_inner = clipped_inner.frame_motion(curve);
+    }
+    surface = surface.child(clipped_inner);
     if theme.motion {
         surface = surface
             .frame_motion(Curve::Spring(island_spring))
-            .press_scale_xy(0.984, 0.963)
+            // Uniform scaling keeps the backdrop effect in window coordinates.
+            .press_scale(0.978)
             .press_motion(
                 Curve::tween(0.075, Easing::EASE_OUT),
-                Curve::Spring(Spring::new(0.32, 0.18)),
+                Curve::Spring(REBOUND),
             );
     }
 
-    let mut root = el()
-        .key("audio-island")
+    el().key("audio-island")
         .absolute(0., 0.)
         .size(w, h)
         .fill(Color::TRANSPARENT)
-        .child(surface);
+        .transition(Transition::none())
+        .on_window_focus(move |s: &mut S, focused, tx| {
+            if !focused {
+                dispatch(s, IslandAction::DismissSearchOutside, tx);
+            }
+        })
+        .child(media_drop_target(surface, dispatch))
+}
 
-    if theme.motion {
-        root = root
-            .transition(Transition::opacity().combined(Transition::scale(0.965)))
-            .transition_motion(Curve::tween(0.20, Easing::ENTER), Curve::linear(0.14));
-    }
-
-    // Full-capsule perimeter progress ring (12 o'clock clockwise) in resting pill mode.
-    if !showing_live && !show_expanded && snap.duration > 0. {
-        let progress = snap.progress;
-        let ring = el()
-            .key("audio-island-progress")
-            .absolute(0., 0.)
-            .size(w, h)
-            .shape_between(["audio-island-surface".to_owned()], move |rects, _| {
-                let Some([[rx, ry, rw, rh]]) = rects else {
-                    return Shape::new();
-                };
-                transport::outline_at(rx, ry, rw, rh, accent).drawn(progress)
-            });
-        root = root.child(ring);
-    }
-
-    root
+/// Dismisses Desktop Music Island search mode when the host window loses focus.
+pub(super) fn dismiss_search_on_blur(s: &mut Player, tx: &mut Tx) {
+    dispatch_player(s, IslandAction::DismissSearchOutside, tx);
 }
 
 /// Renders the Audio Dynamic Island inside the main window (used by unit tests & `playback_test`).
@@ -2128,11 +3235,23 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> El {
         s.hover.index(HoverGroup::AudioIsland),
         s.scrub,
         s.island.audio_island_anchor,
+        s.island.audio_drop_intent,
+        s.island.audio_island_search_open,
+        &s.island.audio_island_search,
+        s.island.audio_island_search_idx,
+        |s: &mut Player| &mut s.island.audio_island_search,
+        |s: &mut Player, tx: &mut Tx| {
+            s.island.audio_island_search_idx = 0;
+            tx.animated();
+        },
         w,
         h,
         theme,
         dispatch_player,
     )
+    .on_background_press(|s: &mut Player, tx: &mut Tx| {
+        dispatch_player(s, IslandAction::DismissSearchOutside, tx);
+    })
 }
 
 /// Renders the Audio Dynamic Island inside Rune's native transparent floating `Overlay`.
@@ -2142,7 +3261,7 @@ pub(crate) fn overlay_view(st: &AudioOverlayState, cx: &mut Cx<AudioOverlayState
     let (w, h) = cx.window_size();
     let settings = st.snap.settings;
     let light = !settings.scheme.is_dark(cx.system_dark());
-    let motion = settings.motion;
+    let motion = settings.motion && !cx.system_reduced_motion();
     cx.reduced_motion(!motion);
     let p = match settings.accent {
         Accent::Video => st.snap.adaptive,
@@ -2154,13 +3273,23 @@ pub(crate) fn overlay_view(st: &AudioOverlayState, cx: &mut Cx<AudioOverlayState
         accent: palette::legible(p.accent, false),
         wash: p.wash,
         secondary: palette::legible(p.secondary, false),
-        glass: settings.glass,
+        glass: settings.glass && !cx.system_reduced_transparency(),
+        high_contrast: cx.system_increased_contrast(),
         motion,
         light,
         scale: settings.text_scale.factor(),
         fg: if light { ink() } else { white() },
         base: Color::srgb(if light { 0xfaf9f5 } else { 0x1e1d1b }),
     };
+    let energize = if st.scrub.is_some() || st.snap.volume_dragging {
+        1.0
+    } else if st.hovered || st.search_open {
+        0.35
+    } else {
+        0.0
+    };
+    super::glass_compositor::publish_desktop_interaction(st.pointer, energize);
+    super::glass_compositor::publish_desktop_tuning(settings.glass_tuning);
     let mut root = render_capsule(
         &st.snap,
         st.hovered,
@@ -2168,15 +3297,50 @@ pub(crate) fn overlay_view(st: &AudioOverlayState, cx: &mut Cx<AudioOverlayState
         st.hover_btn,
         st.scrub,
         st.anchor,
+        st.drop_intent,
+        st.search_open,
+        &st.search,
+        st.search_idx,
+        |st: &mut AudioOverlayState| &mut st.search,
+        |st: &mut AudioOverlayState, tx: &mut Tx| {
+            st.search_idx = 0;
+            tx.animated();
+        },
         w,
         h,
         theme,
         dispatch_overlay,
-    );
+    )
+    .on_pointer_move_local(|st: &mut AudioOverlayState, p, _| {
+        let next = [p.x, p.y];
+        if st.pointer.is_none_or(|prev| (prev[0] - next[0]).hypot(prev[1] - next[1]) >= 2.0) {
+            st.pointer = Some(next);
+        }
+    });
     if let Some(surface) = root.children.first_mut() {
-        *surface = std::mem::replace(surface, el()).on_screen_layout(|st: &mut AudioOverlayState, rect| {
-            st.observe_screen_rect(rect);
+        let mut island = std::mem::replace(surface, el()).on_screen_layout(|st: &mut AudioOverlayState, rect| {
+            if st.reveal_start.is_none() {
+                st.observe_screen_rect(rect);
+            }
         });
+        // Transform one live surface. Group opacity would force the glass into a
+        // transparent offscreen layer during the very frames that need it most.
+        if st.reveal_start.is_some() && motion {
+            let x = match st.anchor.x {
+                AnchorX::Left => 0.,
+                AnchorX::Center => 0.5,
+                AnchorX::Right => 1.,
+            };
+            let (y, offset) = match st.anchor.y {
+                AnchorY::Top => (0., -8.),
+                AnchorY::Bottom => (1., 10.),
+            };
+            let remaining = 1. - st.reveal_progress;
+            island = island.origin(x, y)
+                .offset(0., offset * remaining)
+                .scale(1. - 0.2 * remaining);
+        }
+        *surface = island;
     }
     root
 }

@@ -49,6 +49,9 @@ pub struct Library {
     pub source: HomeSource,
     pub last_playlist: usize,
     pub playlist_media: Vec<PlaylistMedia>,
+    /// Pre-scanned media items for every playlist (`playlist_items[idx]`), powering instant
+    /// zero-I/O cross-playlist search in the Home Omnibox ("一切皆可搜").
+    pub playlist_items: Vec<Vec<PlaylistMedia>>,
 }
 
 pub const AUDIO_EXTS: &[&str] = &[
@@ -199,7 +202,9 @@ pub fn has_archive_magic(path: &Path) -> bool {
         || (n >= 262 && &head[257..262] == b"ustar")
 }
 
-pub fn validate_media(path: &Path) -> Result<(), &'static str> {
+/// Pure in-memory media path check (URL syntax + extension) used when loading persisted
+/// `library.tsv` on startup so cold start never opens hundreds of local files on disk.
+pub fn validate_media_fast(path: &Path) -> Result<(), &'static str> {
     if let Some(raw) = path.to_str()
         && is_stream_url_str(raw)
     {
@@ -214,6 +219,14 @@ pub fn validate_media(path: &Path) -> Result<(), &'static str> {
     }
     if !is_media(path) {
         return Err("不支持的文件格式，请打开视频或音频文件");
+    }
+    Ok(())
+}
+
+pub fn validate_media(path: &Path) -> Result<(), &'static str> {
+    validate_media_fast(path)?;
+    if path.to_str().is_some_and(is_stream_url_str) {
+        return Ok(());
     }
     // Only inspect file magic bytes when the extension looks like media (catches renamed archives
     // without opening thousands of unrelated .jpg/.txt/.nfo files during large folder scans).
@@ -280,26 +293,47 @@ fn sanitize_name(name: &str) -> String {
         .collect()
 }
 
-fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn dedup_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::with_capacity(paths.len());
-    let mut out: Vec<PathBuf> = Vec::with_capacity(paths.len());
-    for p in paths {
-        let key = if is_stream_url(&p) || !cfg!(windows) {
+    paths.retain(|p| {
+        let key = if is_stream_url(p) || !cfg!(windows) {
             p.to_string_lossy().into_owned()
         } else {
             p.to_string_lossy().to_ascii_lowercase()
         };
-        if seen.insert(key) {
-            out.push(p);
+        seen.insert(key)
+    });
+    paths
+}
+
+pub(crate) fn island_selection(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, &'static str> {
+    let mut items = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let entries = fs::read_dir(&path).map_err(|_| "无法读取拖入的文件夹")?;
+            items.extend(folder_media(entries).into_iter().map(|entry| entry.path));
+        } else {
+            if !path.is_file() {
+                return Err("无法访问拖入的文件");
+            }
+            validate_media(&path)?;
+            items.push(path);
         }
     }
-    out
+    if items.is_empty() {
+        return Err("未找到可播放的媒体");
+    }
+    Ok(items)
 }
 
 fn scan_folder(dir: &Path) -> Vec<PlaylistMedia> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
+    folder_media(entries)
+}
+
+fn folder_media(entries: fs::ReadDir) -> Vec<PlaylistMedia> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -330,7 +364,7 @@ pub fn scan_siblings(path: &Path) -> Vec<PathBuf> {
     scan_folder(parent).into_iter().map(|m| m.path).collect()
 }
 
-fn scan_playlist(playlist: &Playlist) -> Vec<PlaylistMedia> {
+pub(crate) fn scan_playlist(playlist: &Playlist) -> Vec<PlaylistMedia> {
     let mut out = Vec::new();
     // 1. Explicit curated items (stream URLs & picked local files) stay in user order at top.
     for path in &playlist.files {
@@ -420,7 +454,7 @@ impl Library {
                         && lib.recent.len() < MAX_RECENT
                     {
                         let p = PathBuf::from(raw);
-                        if validate_media(&p).is_ok()
+                        if validate_media_fast(&p).is_ok()
                             && !lib.recent.iter().any(|r| same_path(&r.path, &p))
                         {
                             lib.recent.push(RecentItem {
@@ -460,7 +494,7 @@ impl Library {
                         && let Some(pl) = lib.playlists.last_mut()
                     {
                         let p = PathBuf::from(raw);
-                        if validate_media(&p).is_ok() && !pl.files.iter().any(|f| same_path(f, &p))
+                        if validate_media_fast(&p).is_ok() && !pl.files.iter().any(|f| same_path(f, &p))
                         {
                             pl.files.push(p);
                         }
@@ -590,6 +624,17 @@ impl Library {
         self.save();
     }
 
+    pub fn remove_recent(&mut self, path: &Path) -> bool {
+        let before = self.recent.len();
+        self.recent.retain(|r| !same_path(&r.path, path));
+        if self.recent.len() != before {
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn create_playlist(
         &mut self,
         name: String,
@@ -714,13 +759,21 @@ impl Library {
             .and_then(|idx| self.playlists.get(idx))
     }
 
+    pub fn media_for_playlist(&self, idx: usize) -> &[PlaylistMedia] {
+        self.playlist_items
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn rescan(&mut self) {
+        self.playlist_items = self.playlists.iter().map(scan_playlist).collect();
         self.playlist_media = match self.source {
             HomeSource::Recent => Vec::new(),
             HomeSource::Playlist(idx) => self
-                .playlists
+                .playlist_items
                 .get(idx)
-                .map(scan_playlist)
+                .cloned()
                 .unwrap_or_default(),
         };
     }

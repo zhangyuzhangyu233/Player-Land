@@ -18,6 +18,7 @@ mod system_font;
 mod ui;
 mod updater;
 mod video;
+mod voice;
 
 use ktp_core::{Command, Engine, Phase, Snapshot};
 use rune::{
@@ -81,6 +82,19 @@ pub(crate) fn send_to_main(f: impl FnOnce(&mut Player, &mut Tx) + Send + 'static
 pub(crate) fn reposition_audio_overlay(placement: rune::OverlayPlacement) {
     if let Some(overlay) = audio_overlay() {
         overlay.set_placement(Some(placement));
+        ui::desktop_backdrop::request_refresh(true);
+    }
+}
+
+pub(crate) fn request_audio_overlay_keys() {
+    if let Some(overlay) = audio_overlay() {
+        overlay.request_keys();
+    }
+}
+
+pub(crate) fn release_audio_overlay_keys() {
+    if let Some(overlay) = audio_overlay() {
+        overlay.release_keys();
     }
 }
 
@@ -137,6 +151,13 @@ enum Panel {
     Info,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeDrawer {
+    Recent,
+    Playlist,
+    NewPlaylist,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     #[default]
@@ -144,6 +165,7 @@ pub(crate) enum SettingsTab {
     Island,
     Playback,
     Library,
+    Experimental,
     Help,
     About,
 }
@@ -184,6 +206,18 @@ pub(crate) enum MiniMode {
     AudioIsland,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IslandDrop {
+    Play,
+    Queue,
+    Lyrics,
+    Unsupported,
+}
+
+fn is_lrc(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lrc"))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PipRestore {
     size: (f32, f32),
@@ -202,13 +236,8 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    fn set(&mut self, current: &Path, mut items: Vec<PathBuf>, label: Option<String>) {
-        let mut dedup: Vec<PathBuf> = Vec::with_capacity(items.len() + 1);
-        for item in items.drain(..) {
-            if !dedup.iter().any(|p| library::same_path(p, &item)) {
-                dedup.push(item);
-            }
-        }
+    fn set(&mut self, current: &Path, items: Vec<PathBuf>, label: Option<String>) {
+        let mut dedup = library::dedup_paths(items);
         let idx = if let Some(pos) = dedup.iter().position(|p| library::same_path(p, current)) {
             pos
         } else {
@@ -219,6 +248,22 @@ impl Queue {
         self.index = idx;
         self.history.clear();
         self.label = label;
+    }
+
+    fn append(&mut self, current: Option<&Path>, items: Vec<PathBuf>) -> usize {
+        if self.items.is_empty() && let Some(current) = current {
+            self.items.push(current.to_owned());
+            self.index = 0;
+        }
+        // Keep first occurrences so the current index and playback history stay valid.
+        let before = self.items.len();
+        self.items.extend(items);
+        self.items = library::dedup_paths(std::mem::take(&mut self.items));
+        let added = self.items.len() - before;
+        if added > 0 {
+            self.label = Some("临时播放队列".into());
+        }
+        added
     }
 
     fn next_rand(&mut self, seed_hint: u64) -> u64 {
@@ -317,14 +362,23 @@ enum Feedback {
 
 struct Player {
     settings: Settings,
+    bg_home: bool,
+    home_drawer: Option<HomeDrawer>,
     home_search: TextEdit,
-    preferences: bool,
+    home_search_scope: ui::SearchScope,
+    home_search_idx: usize,
+    omni_overlay: bool,
     playlist_picker: bool,
-    settings_tab: SettingsTab,
-    settings_search: TextEdit,
-    settings_focus: Option<usize>,
-    settings_dropdown: Option<&'static str>,
+    sidebar: ui::SidebarState,
+    context_menu: Option<ui::ContextMenuState>,
+    settings_ui: ui::SettingsUiState,
     updater: updater::UpdateService,
+    voice: voice::VoiceService,
+    voice_wave: ui::VoiceWave,
+    voice_pre_text: Option<(voice::VoiceTarget, String)>,
+    /// True when Player Land auto-paused active media upon entering voice dictation so we
+    /// seamlessly resume it once dictation finishes or cancels.
+    voice_paused_playback: bool,
     eq_store: eq_store::EqStore,
     eq_settings_scope: EqScope,
     eq_active_band: Option<usize>,
@@ -337,6 +391,7 @@ struct Player {
     island: island::Island,
     hover: island::HoverState,
     library: library::Library,
+    omni_catalog_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<ui::OmniCatalog>)>>,
     queue: Queue,
     covers: covers::Covers,
     source_menu: bool,
@@ -350,6 +405,7 @@ struct Player {
     music_light: ui::MusicLight,
     lyrics_key: Option<(PathBuf, Option<String>, Option<String>)>,
     audio_palette_path: Option<PathBuf>,
+    last_music_hue: Option<f32>,
     rotation: u16,
     ab_loop: AbLoop,
     generation: u64,
@@ -370,6 +426,7 @@ struct Player {
     controls: Controls,
     pointer: Option<(f32, f32)>,
     viewport: Option<(f32, f32)>,
+    window_size_save_at: Option<f64>,
     error: Option<String>,
     toast: Option<(Feedback, f64)>,
 }
@@ -398,6 +455,9 @@ impl Player {
             }
         }
         let settings = Settings::initial();
+        let voice = voice::VoiceService::initial();
+        let mut settings_ui = ui::SettingsUiState::default();
+        settings_ui.sync_voice_inputs(&voice.config);
         let mut island = island::Island::default();
         let mut queue = Queue::default();
         if let Some(p) = media.file.as_deref() {
@@ -412,14 +472,21 @@ impl Player {
         }
         Self {
             settings,
+            bg_home: false,
+            home_drawer: None,
             home_search: TextEdit::default(),
-            preferences: false,
+            home_search_scope: ui::SearchScope::All,
+            home_search_idx: 0,
+            omni_overlay: false,
             playlist_picker: false,
-            settings_tab: SettingsTab::Appearance,
-            settings_search: TextEdit::default(),
-            settings_focus: None,
-            settings_dropdown: None,
+            sidebar: ui::SidebarState::default(),
+            context_menu: None,
+            settings_ui,
             updater: updater::UpdateService::default(),
+            voice,
+            voice_wave: ui::VoiceWave::default(),
+            voice_pre_text: None,
+            voice_paused_playback: false,
             eq_store: eq_store::EqStore::initial(),
             eq_settings_scope: EqScope::Audio,
             eq_active_band: None,
@@ -432,6 +499,7 @@ impl Player {
             island,
             hover: island::HoverState::default(),
             library: library::Library::initial(),
+            omni_catalog_cache: std::cell::RefCell::new(None),
             queue,
             covers: covers::Covers::default(),
             source_menu: false,
@@ -445,6 +513,7 @@ impl Player {
             music_light: ui::MusicLight::default(),
             lyrics_key: None,
             audio_palette_path: None,
+            last_music_hue: None,
             rotation: 0,
             ab_loop: AbLoop::Off,
             generation: 1,
@@ -465,6 +534,7 @@ impl Player {
             controls: Controls::shown(0., settings.delay_ms),
             pointer: None,
             viewport: None,
+            window_size_save_at: None,
             error,
             toast: None,
         }
@@ -517,21 +587,530 @@ impl Player {
     }
 
     fn open(&mut self, path: PathBuf, tx: &mut Tx) {
+        self.context_menu = None;
+        self.voice_paused_playback = false;
         self.open_internal(path, None, tx);
+    }
+
+    pub(crate) fn showing_home(&self) -> bool {
+        self.bg_home || self.media.file.is_none()
+    }
+
+    pub(crate) fn has_background_playback(&self) -> bool {
+        self.bg_home && self.media.file.is_some()
+    }
+
+    pub(crate) fn toggle_home_drawer(&mut self, drawer: HomeDrawer, tx: &mut Tx) {
+        if !self.showing_home() {
+            self.omni_overlay = false;
+            match drawer {
+                HomeDrawer::Recent => {
+                    self.select_home_source(library::HomeSource::Recent);
+                    self.open_playlist_picker(tx);
+                }
+                HomeDrawer::Playlist => {
+                    if let Some(idx) = self.library.selected_playlist_index() {
+                        self.select_home_source(library::HomeSource::Playlist(idx));
+                    }
+                    self.open_playlist_picker(tx);
+                }
+                HomeDrawer::NewPlaylist => self.open_playlist_modal(tx),
+            }
+            return;
+        }
+        self.source_menu = false;
+        self.hover.clear();
+        if self.home_drawer == Some(drawer) && self.home_search.text.trim().is_empty() {
+            if drawer == HomeDrawer::NewPlaylist {
+                self.close_playlist_modal(tx);
+            } else {
+                self.home_drawer = None;
+                tx.animated();
+            }
+        } else if drawer == HomeDrawer::NewPlaylist {
+            self.open_playlist_modal(tx);
+        } else {
+            self.open_home_drawer(drawer, tx);
+        }
+    }
+
+    pub(crate) fn open_home_drawer(&mut self, drawer: HomeDrawer, tx: &mut Tx) {
+        self.reset_home_query();
+        self.source_menu = false;
+        self.hover.clear();
+        if drawer != HomeDrawer::NewPlaylist {
+            self.playlist_modal = None;
+        }
+        match drawer {
+            HomeDrawer::Recent => self.library.select_source(library::HomeSource::Recent),
+            HomeDrawer::Playlist => {
+                if let Some(idx) = self.library.selected_playlist_index() {
+                    self.library
+                        .select_source(library::HomeSource::Playlist(idx));
+                }
+            }
+            HomeDrawer::NewPlaylist => {
+                if self.playlist_modal.is_none() {
+                    self.playlist_modal = Some(PlaylistDraft::default());
+                }
+            }
+        }
+        self.home_drawer = Some(drawer);
+        tx.animated();
+    }
+
+    pub(crate) fn close_home_drawer(&mut self, tx: &mut Tx) {
+        if self.home_drawer == Some(HomeDrawer::NewPlaylist) {
+            self.playlist_modal = None;
+        }
+        self.home_drawer = None;
+        self.source_menu = false;
+        self.hover.clear();
+        tx.animated();
+    }
+
+    pub(crate) fn resume_stage(&mut self, tx: &mut Tx) {
+        if self.media.file.is_none() {
+            return;
+        }
+        self.bg_home = false;
+        self.home_drawer = None;
+        self.omni_overlay = false;
+        self.source_menu = false;
+        self.home_search = TextEdit::default();
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
+        self.island.bg_island_hovered = false;
+        self.island.bg_island_hover_w = 0.;
+        self.hover.clear();
+        self.dragging = false;
+        self.controls = Controls::shown(tx.clock(), self.settings.delay_ms);
+        self.sync_sampling();
+        tx.set_title(format!("{} · Player Land", self.name()));
+        self.reveal(tx);
+        tx.animated();
+    }
+
+    pub(crate) fn open_omni_overlay(&mut self, tx: &mut Tx) {
+        if self.showing_home() {
+            self.source_menu = false;
+            self.hover.clear();
+            tx.focus_when_shown("home-search", true);
+            tx.animated();
+            return;
+        }
+        if self.is_mini() {
+            self.exit_mini(tx);
+        }
+        self.panel = None;
+        self.sidebar.close();
+        self.settings_ui.close_modal();
+        self.playlist_picker = false;
+        self.playlist_modal = None;
+        self.source_menu = false;
+        self.home_search = TextEdit::default();
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
+        self.omni_overlay = true;
+        self.hover.clear();
+        tx.focus_when_shown("home-search", false);
+        tx.animated();
+    }
+
+    pub(crate) fn close_omni_overlay(&mut self, tx: &mut Tx) {
+        if !self.omni_overlay && self.playlist_modal.is_none() {
+            return;
+        }
+        self.omni_overlay = false;
+        self.playlist_modal = None;
+        self.home_drawer = None;
+        self.home_search = TextEdit::default();
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
+        self.hover.clear();
+        tx.blur();
+        if self.media.loaded() {
+            self.reveal(tx);
+        }
+        tx.animated();
+    }
+
+    pub(crate) fn open_settings_item(
+        &mut self,
+        tab: SettingsTab,
+        index: usize,
+        query: &str,
+        tx: &mut Tx,
+    ) {
+        self.appearance(true, tx);
+        self.settings_ui.open_modal(Some(tab));
+        self.settings_ui.search = TextEdit::new(query);
+        self.settings_ui.focused_item = Some(index);
+        self.hover.clear();
+        tx.animated();
+    }
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        x: f32,
+        y: f32,
+        kind: ui::ContextMenuKind,
+        tx: &mut Tx,
+    ) {
+        if self.settings_ui.is_open() || self.is_audio_island() {
+            return;
+        }
+        self.panel = None;
+        self.source_menu = false;
+        self.hover.leave_group(island::HoverGroup::ContextMenu, tx);
+        self.context_menu = Some(ui::ContextMenuState { x, y, kind });
+        tx.animated();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, tx: &mut Tx) {
+        if self.context_menu.take().is_some() {
+            self.hover.leave_group(island::HoverGroup::ContextMenu, tx);
+            tx.animated();
+        }
+    }
+
+    pub(crate) fn voice_button_visible(&self) -> bool {
+        self.settings.experimental_mode && self.settings.voice_input_enabled
+    }
+
+    pub(crate) fn tap_about_version(&mut self, tx: &mut Tx) {
+        if self.settings.experimental_mode {
+            self.message("已开启实验性模式与候选版（RC）更新通道", tx);
+            tx.animated();
+            return;
+        }
+        let taps = self.settings_ui.record_about_version_tap(self.now);
+        match taps {
+            3 => self.message("再点击 2 次开启实验性功能与候选版更新通道", tx),
+            4 => self.message("再点击 1 次开启实验性功能与候选版更新通道", tx),
+            5.. => {
+                self.hover.clear();
+            }
+            _ => {}
+        }
+        tx.animated();
+    }
+
+    pub(crate) fn close_exp_unlock_modal(&mut self, tx: &mut Tx) {
+        if self.settings_ui.close_exp_unlock_modal() {
+            self.hover.clear();
+            tx.animated();
+        }
+    }
+
+    pub(crate) fn enable_experimental_mode(&mut self, tx: &mut Tx) {
+        if self.settings_ui.exp_unlock_remaining_secs(self.now) > 0 {
+            return;
+        }
+        self.settings_ui.exp_unlock_modal = false;
+        self.settings_ui.about_version_taps = 0;
+        let next = Settings {
+            experimental_mode: true,
+            ..self.settings
+        };
+        self.apply_settings(next, tx);
+        self.settings_ui.select_tab(SettingsTab::Experimental);
+        self.sync_audio_overlay();
+        self.message("已开启实验性模式，已切换至候选版（RC）更新通道", tx);
+        self.check_for_updates(false, tx);
+        tx.animated();
+    }
+
+    pub(crate) fn disable_experimental_mode(&mut self, tx: &mut Tx) {
+        self.cancel_voice_dictation(tx);
+        self.voice.shutdown_offline();
+        self.updater.clear_prerelease();
+        let next = Settings {
+            experimental_mode: false,
+            voice_input_enabled: false,
+            ..self.settings
+        };
+        self.apply_settings(next, tx);
+        if self.settings_ui.tab == SettingsTab::Experimental {
+            self.settings_ui.select_tab(SettingsTab::Appearance);
+        }
+        self.sync_audio_overlay();
+        self.message("已退出实验性模式，已恢复正式版更新通道", tx);
+        tx.animated();
+    }
+
+    pub(crate) fn set_voice_input_enabled(&mut self, enabled: bool, tx: &mut Tx) {
+        if !enabled {
+            self.cancel_voice_dictation(tx);
+            self.voice.shutdown_offline();
+        } else {
+            self.voice.warmup_offline();
+        }
+        let next = Settings {
+            voice_input_enabled: enabled,
+            ..self.settings
+        };
+        self.apply_settings(next, tx);
+        self.sync_audio_overlay();
+        tx.animated();
+    }
+
+    pub(crate) fn download_voice_module(&mut self, tx: &mut Tx) {
+        self.voice.start_download(self.wake.clone());
+        tx.animated();
+    }
+
+    pub(crate) fn browse_voice_module(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "选择 experimental/voice-input 语音模块 (ktp-exp-voice.exe)".into(),
+            ..Default::default()
+        }
+        .filter("实验性语音模块", &["exe"]);
+        tx.open_file(options, |s: &mut Player, result, tx| match result {
+            Ok(Some(path)) => match s.voice.import_local_binary(&path) {
+                Ok(version) => {
+                    s.settings_ui.sync_voice_inputs(&s.voice.config);
+                    let next = Settings {
+                        voice_input_enabled: true,
+                        ..s.settings
+                    };
+                    s.apply_settings(next, tx);
+                    s.message(format!("已导入语音输入模块 v{version}"), tx);
+                    tx.animated();
+                }
+                Err(err) => {
+                    s.voice.last_error = Some(err.clone());
+                    s.message(err, tx);
+                    tx.animated();
+                }
+            },
+            Ok(None) => {}
+            Err(e) => s.message(format!("无法打开选择窗口 · {e}"), tx),
+        });
+    }
+
+    pub(crate) fn uninstall_voice_module(&mut self, tx: &mut Tx) {
+        match self.voice.uninstall() {
+            Ok(()) => {
+                if self.settings.voice_input_enabled {
+                    let next = Settings {
+                        voice_input_enabled: false,
+                        ..self.settings
+                    };
+                    self.apply_settings(next, tx);
+                }
+                self.sync_audio_overlay();
+                self.message("已彻底卸载语音输入实验性模块", tx);
+                tx.animated();
+            }
+            Err(err) => {
+                self.message(err, tx);
+                tx.animated();
+            }
+        }
+    }
+
+    pub(crate) fn sync_voice_config_from_inputs(&mut self, tx: &mut Tx) {
+        self.voice.config.endpoint = self.settings_ui.voice_endpoint.text.trim().to_owned();
+        self.voice.config.api_key = self.settings_ui.voice_api_key.text.trim().to_owned();
+        self.voice.config.model = self.settings_ui.voice_model.text.trim().to_owned();
+        self.voice.last_error = None;
+        self.voice.clear_test_state();
+        self.voice.save_config();
+        tx.instant();
+    }
+
+    pub(crate) fn test_voice_connection(&mut self, tx: &mut Tx) {
+        self.voice.start_connection_test(self.wake.clone());
+        tx.animated();
+    }
+
+    pub(crate) fn select_voice_mic(&mut self, device: String, tx: &mut Tx) {
+        self.voice.config.mic_device = device;
+        self.voice.save_config();
+        tx.animated();
+    }
+
+    pub(crate) fn refresh_voice_mics(&mut self, tx: &mut Tx) {
+        self.voice.refresh_microphones();
+        tx.animated();
+    }
+
+    pub(crate) fn toggle_voice_dictation(&mut self, target: voice::VoiceTarget, tx: &mut Tx) {
+        if self.voice.is_recording() {
+            self.voice.stop_and_transcribe();
+            self.sync_audio_overlay();
+            tx.animated();
+            return;
+        }
+        if self.voice.is_transcribing() {
+            self.cancel_voice_dictation(tx);
+            return;
+        }
+        if self.voice.config.use_api && (!self.voice.is_installed() || !self.voice.config.is_ready()) {
+            if self.is_audio_island() {
+                self.exit_mini(tx);
+            }
+            self.settings_ui.sync_voice_inputs(&self.voice.config);
+            self.open_settings(SettingsTab::Experimental, tx);
+            self.message("请在「设置 → 实验性」中选择离线听写或配置语音 API", tx);
+            return;
+        }
+        let prev_text = match target {
+            voice::VoiceTarget::HomeSearch => self.home_search.text.clone(),
+            voice::VoiceTarget::AudioIslandSearch => self.island.audio_island_search.text.clone(),
+        };
+        let was_playing = self.media.playing();
+        if was_playing {
+            self.send(Command::TogglePause);
+            self.voice_paused_playback = true;
+        }
+        match self.voice.start_recording(target, self.wake.clone(), &self.library, &self.media) {
+            Ok(()) => {
+                self.voice_pre_text = Some((target, prev_text));
+                self.sync_audio_overlay();
+                tx.animated();
+            }
+            Err(err) => {
+                if was_playing {
+                    self.resume_voice_paused_playback();
+                }
+                self.message(err, tx);
+                tx.animated();
+            }
+        }
+    }
+
+    fn resume_voice_paused_playback(&mut self) {
+        if !self.voice_paused_playback {
+            return;
+        }
+        self.voice_paused_playback = false;
+        if self.media.loaded() && !self.media.playing() && self.media.phase != Phase::Ended {
+            self.send(Command::TogglePause);
+        }
+    }
+
+    pub(crate) fn cancel_voice_dictation(&mut self, tx: &mut Tx) {
+        if !self.voice.is_busy() {
+            self.resume_voice_paused_playback();
+            return;
+        }
+        self.voice.cancel();
+        self.resume_voice_paused_playback();
+        self.restore_voice_search(tx);
+    }
+
+    fn restore_voice_search(&mut self, tx: &mut Tx) {
+        if let Some((target, prev)) = self.voice_pre_text.take() {
+            match target {
+                voice::VoiceTarget::HomeSearch => {
+                    self.home_search = TextEdit::new(&prev);
+                    self.home_search_idx = 0;
+                }
+                voice::VoiceTarget::AudioIslandSearch => {
+                    self.island.audio_island_search = TextEdit::new(&prev);
+                    self.island.audio_island_search_idx = 0;
+                    if let Some(ov) = audio_overlay() {
+                        let prev_clone = prev.clone();
+                        ov.update(move |st, otx| {
+                            st.search = TextEdit::new(&prev_clone);
+                            st.search_idx = 0;
+                            otx.animated();
+                        });
+                    }
+                }
+            }
+        }
+        self.sync_audio_overlay();
+        tx.animated();
+    }
+
+    pub(crate) fn open_from_search_media(
+        &mut self,
+        path: PathBuf,
+        playlist_idx: Option<usize>,
+        tx: &mut Tx,
+    ) {
+        let queue_seed = if let Some(idx) = playlist_idx {
+            let items: Vec<PathBuf> = self
+                .library
+                .media_for_playlist(idx)
+                .iter()
+                .map(|m| m.path.clone())
+                .collect();
+            let label = self.library.playlists.get(idx).map(|p| p.name.clone());
+            (!items.is_empty()).then_some((items, label))
+        } else if self.library.recent.len() > 1
+            && self
+                .library
+                .recent
+                .iter()
+                .any(|r| library::same_path(&r.path, &path))
+        {
+            let items: Vec<PathBuf> = self
+                .library
+                .recent
+                .iter()
+                .map(|r| r.path.clone())
+                .collect();
+            Some((items, Some("最近播放".into())))
+        } else {
+            None
+        };
+        self.open_internal(path, queue_seed, tx);
+    }
+
+    pub(crate) fn bg_wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
+        if !self.has_background_playback()
+            || !self.media.loaded()
+            || !self.settings.wheel_volume
+            || e.touch
+            || e.dy.abs() <= e.dx.abs()
+        {
+            return false;
+        }
+        let step = self.settings.volume_step as f32;
+        let delta = if e.precise {
+            (e.dy / 9.).clamp(-step, step)
+        } else {
+            e.dy.signum() * step
+        };
+        if delta.abs() >= 1. {
+            self.step_volume(delta as f64, tx);
+            true
+        } else {
+            false
+        }
     }
 
     fn select_home_source(&mut self, source: library::HomeSource) {
         if self.library.source != source {
             self.home_search = TextEdit::default();
+            self.home_search_idx = 0;
             self.hover.clear();
         }
         self.library.select_source(source);
     }
 
-    fn clear_home_search(&mut self, tx: &mut Tx) {
+    fn reset_home_query(&mut self) {
         self.home_search = TextEdit::default();
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
+    }
+
+    fn dismiss_home_panels(&mut self, tx: &mut Tx) {
+        self.reset_home_query();
+        self.playlist_modal = None;
+        self.close_home_drawer(tx);
+        tx.blur();
+    }
+
+    fn clear_home_search(&mut self, tx: &mut Tx) {
+        self.reset_home_query();
         self.hover.clear();
         tx.focus_when_shown("home-search", false);
+        tx.animated();
     }
 
     fn open_from_home(&mut self, path: PathBuf, tx: &mut Tx) {
@@ -560,6 +1139,62 @@ impl Player {
         self.open_internal(path, queue_seed, tx);
     }
 
+    fn open_island_drop(&mut self, paths: Vec<PathBuf>, action: IslandDrop, tx: &mut Tx) {
+        if action == IslandDrop::Lyrics {
+            if let [path] = paths.as_slice() && is_lrc(path) && self.is_audio_media() {
+                self.open(path.clone(), tx);
+            }
+            return;
+        }
+        if action == IslandDrop::Unsupported {
+            return;
+        }
+        let folder = paths.iter().any(|p| p.is_dir());
+        if (folder || paths.len() > 1) && main_app().is_some() {
+            let current = self.media.file.clone();
+            std::thread::spawn(move || {
+                let items = library::island_selection(paths);
+                send_to_main(move |s, tx| {
+                    if s.media.file == current {
+                        s.apply_island_selection(items, action, folder, tx);
+                        s.sync_audio_overlay();
+                    }
+                });
+            });
+            return;
+        }
+        self.apply_island_selection(library::island_selection(paths), action, folder, tx);
+    }
+
+    fn apply_island_selection(
+        &mut self,
+        selection: Result<Vec<PathBuf>, &'static str>,
+        action: IslandDrop,
+        folder: bool,
+        tx: &mut Tx,
+    ) {
+        let items = match selection {
+            Ok(items) => items,
+            Err(reason) => {
+                self.message(reason, tx);
+                return;
+            }
+        };
+        if action == IslandDrop::Queue {
+            let added = self.queue.append(self.media.file.as_deref(), items);
+            if added == 0 {
+                self.message("已在队列中", tx);
+            } else {
+                self.message(format!("已加入队列 · {added} 项"), tx);
+            }
+            tx.animated();
+            return;
+        }
+        let first = items[0].clone();
+        let queue = (folder || items.len() > 1).then(|| (items, Some("拖入的媒体".into())));
+        self.open_internal(first, queue, tx);
+    }
+
     fn open_internal(
         &mut self,
         path: PathBuf,
@@ -572,28 +1207,30 @@ impl Player {
         if path.is_dir() {
             let label = library::file_label(&path);
             self.home_search = TextEdit::default();
+            self.home_search_idx = 0;
             self.library.add_folder(path);
+            if self.showing_home() {
+                self.home_drawer = Some(HomeDrawer::Playlist);
+            }
             self.message(format!("已创建播放列表 · {label}"), tx);
             tx.animated();
             return;
         }
         if subtitle(&path) {
-            if self.is_audio_media()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("lrc"))
-            {
-                if let Ok(bytes) = std::fs::read(&path) {
+            if self.is_audio_media() && is_lrc(&path) {
+                let lyrics = std::fs::read(&path).ok().and_then(|bytes| {
                     let text = lyrics::decode_text_bytes(&bytes);
-                    if let Some(parsed) = lyrics::parse_lrc(&text, lyrics::LyricSource::LocalFile) {
-                        self.lyrics.load_sidecar(parsed);
-                        self.lyric_view = ui::LyricView::default();
-                        self.message("已载入外挂歌词", tx);
-                        tx.animated();
-                        return;
-                    }
+                    lyrics::parse_lrc(&text, lyrics::LyricSource::LocalFile)
+                });
+                if let Some(parsed) = lyrics {
+                    self.lyrics.load_sidecar(parsed);
+                    self.lyric_view = ui::LyricView::default();
+                    self.message("已载入外挂歌词", tx);
+                } else {
+                    self.message("无法读取歌词文件", tx);
                 }
+                tx.animated();
+                return;
             }
             self.reveal(tx);
             if self.media.loaded() {
@@ -604,13 +1241,7 @@ impl Player {
             return;
         }
         if let Err(msg) = library::validate_media(&path) {
-            if self.media.file.is_none() {
-                self.error = Some(msg.into());
-            } else {
-                self.reveal(tx);
-            }
-            self.message(msg, tx);
-            tx.animated();
+            self.playback_failed(msg.into(), tx);
             return;
         }
         if let Some((items, label)) = queue_seed {
@@ -638,12 +1269,34 @@ impl Player {
 
     fn start_media(&mut self, path: PathBuf, track_feedback: Option<bool>, tx: &mut Tx) {
         self.remember_position();
+        let keep_home = self.bg_home && track_feedback.is_some();
+        let keep_drawer = if keep_home { self.home_drawer } else { None };
+        let keep_search = if keep_home {
+            self.home_search.clone()
+        } else {
+            TextEdit::default()
+        };
+        let keep_scope = if keep_home {
+            self.home_search_scope
+        } else {
+            ui::SearchScope::All
+        };
+        let keep_idx = if keep_home { self.home_search_idx } else { 0 };
         self.music_light = ui::MusicLight::default();
         self.library.record_recent(&path, 0., 0.);
         let press = tx.press_point().map(|p| (p.window_x, p.window_y));
-        let keep_expanded = self.media.file.is_some() && self.island.expanded && !self.pip;
+        let keep_expanded = self.media.file.is_some() && self.island.expanded;
+        let prev_adaptive = self.media.file.is_some().then(|| std::mem::take(&mut self.adaptive));
         let label = library::file_label(&path);
         self.reset_view();
+        if let Some(prev) = prev_adaptive {
+            self.adaptive = prev;
+        }
+        self.bg_home = keep_home;
+        self.home_drawer = keep_drawer;
+        self.home_search = keep_search;
+        self.home_search_scope = keep_scope;
+        self.home_search_idx = keep_idx;
         self.controls = Controls::shown(tx.clock(), self.settings.delay_ms);
         self.pointer = press;
         self.island.expanded = if track_feedback.is_some() {
@@ -667,20 +1320,15 @@ impl Player {
         self.media.file = Some(path.into());
         self.media.phase = Phase::Opening;
         self.sync_audio_assets();
-        if self.is_mini() {
-            let desired = if self.is_audio_media() {
-                MiniMode::AudioIsland
-            } else {
-                MiniMode::VideoPip
-            };
-            if desired != self.mini_mode {
-                self.switch_mini_mode(desired, tx);
-            }
-        }
+        // Keep the existing window until update_playback confirms the new
+        // stream type. A failed probe must never open a second mini window.
         if self.ready {
             self.load(tx)
         } else if self.engine.is_none() {
-            self.start_engine()
+            self.start_engine();
+            if let Some(error) = self.error.take() {
+                self.playback_failed(error, tx);
+            }
         }
     }
 
@@ -688,7 +1336,15 @@ impl Player {
         let Some(path) = self.queue.items.get(idx).cloned() else {
             return;
         };
-        if idx != self.queue.index && self.queue.index < self.queue.items.len() {
+        // Previous, manual selection and natural EOF all bypass open_internal.
+        if let Err(msg) = library::validate_media(&path) {
+            self.playback_failed(msg.into(), tx);
+            return;
+        }
+        if track_feedback != Some(false)
+            && idx != self.queue.index
+            && self.queue.index < self.queue.items.len()
+        {
             self.queue.history.push(self.queue.index);
             if self.queue.history.len() > 64 {
                 self.queue.history.remove(0);
@@ -700,11 +1356,7 @@ impl Player {
 
     fn prev_video(&mut self, tx: &mut Tx) {
         if let Some(idx) = self.queue.pick_prev(self.settings.play_order) {
-            let Some(path) = self.queue.items.get(idx).cloned() else {
-                return;
-            };
-            self.queue.index = idx;
-            self.start_media(path, Some(false), tx);
+            self.open_queue_index(idx, Some(false), tx);
         } else if self.media.loaded() && self.media.time > 3. {
             self.seek(0., true);
             self.kick_track_impulse(-1., tx);
@@ -754,7 +1406,9 @@ impl Player {
     }
 
     fn set_play_order(&mut self, order: PlayOrder, tx: &mut Tx) {
-        self.panel = None;
+        if self.panel != Some(Panel::Chapters) {
+            self.panel = None;
+        }
         let next = Settings {
             play_order: order,
             ..self.settings
@@ -901,6 +1555,7 @@ impl Player {
             self.lyrics_key = None;
             return;
         }
+        ui::desktop_backdrop::prewarm();
         self.covers.visible(&covers::CoverKey::artwork(&path), true);
         let title = self.media.audio.as_ref().and_then(|a| a.title.clone());
         let artist = self.media.audio.as_ref().and_then(|a| a.artist.clone());
@@ -918,8 +1573,7 @@ impl Player {
     }
 
     fn sync_pip_aspect(&self, tx: &mut Tx) {
-        let aspect = self.pip_aspect();
-        tx.set_window_aspect_ratio(Some(aspect));
+        tx.set_window_aspect_ratio(Some(self.pip_aspect()));
     }
 
     fn toggle_mini(&mut self, tx: &mut Tx) {
@@ -940,12 +1594,68 @@ impl Player {
         if self.audio_palette_path.as_deref() == Some(file) {
             return false;
         }
-        let Some(pal) = self.covers.palette(&covers::CoverKey::artwork(file)) else {
+        let key = covers::CoverKey::artwork(file);
+        if let Some(pal) = self.covers.palette(&key) {
+            self.audio_palette_path = Some(file.to_path_buf());
+            self.last_music_hue = palette::hue_degrees(pal.accent).or(self.last_music_hue);
+            self.adaptive.set_target(pal, now);
+            return true;
+        }
+        // When a track has no embedded album cover, pick a fresh random harmonious palette
+        // (separated from the previous track's hue) instead of reusing the prior track's color.
+        let confirmed_no_art = !self.media.album_art_only
+            && (self.covers.has_checked(&key)
+                || library::is_stream_url(file)
+                || (self.wake.is_none() && !self.covers.pending(&key)));
+        if !confirmed_no_art {
             return false;
-        };
+        }
+        let pal = palette::random_music_palette(self.last_music_hue);
         self.audio_palette_path = Some(file.to_path_buf());
+        self.last_music_hue = palette::hue_degrees(pal.accent).or(self.last_music_hue);
         self.adaptive.set_target(pal, now);
         true
+    }
+
+    pub(crate) fn cached_omni_catalog(&self) -> std::sync::Arc<ui::OmniCatalog> {
+        use std::hash::{Hash, Hasher};
+        use std::sync::Arc;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.library.recent.len().hash(&mut h);
+        for r in &self.library.recent {
+            r.path.hash(&mut h);
+            (r.time as i64).hash(&mut h);
+            (r.duration as i64).hash(&mut h);
+        }
+        self.library.playlists.len().hash(&mut h);
+        for (idx, pl) in self.library.playlists.iter().enumerate() {
+            pl.name.hash(&mut h);
+            pl.source_count().hash(&mut h);
+            let items = self.library.media_for_playlist(idx);
+            items.len().hash(&mut h);
+            if let Some(first) = items.first() {
+                first.path.hash(&mut h);
+            }
+            if let Some(last) = items.last() {
+                last.path.hash(&mut h);
+            }
+        }
+        (Arc::as_ptr(&self.voice.media_tags) as usize).hash(&mut h);
+        self.settings.experimental_mode.hash(&mut h);
+        let fingerprint = h.finish();
+
+        if let Some((cached_fp, cat)) = self.omni_catalog_cache.borrow().as_ref()
+            && *cached_fp == fingerprint
+        {
+            return Arc::clone(cat);
+        }
+        let fresh = Arc::new(ui::OmniCatalog::from_library(
+            &self.library,
+            self.voice.media_tags.clone(),
+            self.settings.experimental_mode,
+        ));
+        *self.omni_catalog_cache.borrow_mut() = Some((fingerprint, Arc::clone(&fresh)));
+        fresh
     }
 
     pub(crate) fn sync_audio_overlay(&self) {
@@ -955,6 +1665,21 @@ impl Player {
         if let Some(overlay) = audio_overlay() {
             let snap = ui::AudioIslandSnapshot::from_player(self);
             overlay.update_if(move |st, tx| st.apply(snap, tx));
+        }
+    }
+
+    fn place_video_frame(&self, to: [f32; 4], tx: &mut Tx) {
+        tx.set_window_frame(to);
+        if let Some(video) = &self.video {
+            video.resize(to[2] * tx.scale(), to[3] * tx.scale());
+        }
+    }
+
+    fn hide_music_page() {
+        if let Some(app) = main_app() {
+            app.hide();
+        } else if let Some(h) = main_window() {
+            h.hide();
         }
     }
 
@@ -970,7 +1695,9 @@ impl Player {
             .or_else(|| handle.as_ref().and_then(WindowHandle::display).map(|d| d.work_area()));
         match mode {
             MiniMode::VideoPip => {
+                ui::desktop_backdrop::set_active(false);
                 if let Some(overlay) = audio_overlay() {
+                    overlay.release_keys();
                     overlay.hide();
                     overlay.update(|st, _| st.reset_hover());
                 }
@@ -984,15 +1711,14 @@ impl Player {
                     h.set_always_on_top(true);
                 }
                 let (pip_w, pip_h) = self.pip_target_size();
-                let aspect = self.pip_aspect();
                 tx.set_window_backdrop(self.settings.backdrop());
                 tx.set_window_size_limits(Some((256., 144.)), Some((720., 540.)));
-                tx.set_window_aspect_ratio(Some(aspect));
+                self.sync_pip_aspect(tx);
                 if let Some(((wx, wy), (ww, wh))) = work_area {
                     let margin = 24.;
                     let x = (f64::from(wx + ww as i32) / scale) as f32 - pip_w - margin;
                     let y = (f64::from(wy + wh as i32) / scale) as f32 - pip_h - margin;
-                    tx.set_window_frame([x, y, pip_w, pip_h]);
+                    self.place_video_frame([x, y, pip_w, pip_h], tx);
                 } else {
                     tx.resize_window((pip_w, pip_h));
                 }
@@ -1003,16 +1729,10 @@ impl Player {
                     // Production desktop path: host the floating Dynamic Island pill inside a
                     // native transparent click-through Overlay and hide the main window cleanly.
                     let snap = ui::AudioIslandSnapshot::from_player(self);
-                    overlay.update(move |st, _| {
-                        st.reset_hover();
-                        st.snap = snap;
-                    });
+                    Self::hide_music_page();
+                    overlay.update(move |st, tx| st.reveal(snap, tx));
                     overlay.show();
-                    if let Some(app) = main_app() {
-                        app.hide();
-                    } else if let Some(h) = &handle {
-                        h.hide();
-                    }
+                    ui::desktop_backdrop::set_active(true);
                 } else {
                     // Single-window fallback for unit tests & real-GPU playback_test captures.
                     const CANVAS_W: f32 = 680.;
@@ -1048,27 +1768,39 @@ impl Player {
         }
         self.mini_mode = mode;
         self.pip = mode == MiniMode::VideoPip;
+        self.island.audio_drop_intent = None;
         self.island.expanded = false;
         self.island.audio_island_hovered = false;
+        self.island.audio_island_pointer_over = false;
         self.island.audio_island_hover_w = 0.;
         self.reset_volume_bar();
         self.apply_mini_window(mode, tx);
         self.reveal(tx);
-        tx.animated();
+        if self.pip {
+            tx.instant();
+        } else {
+            tx.animated();
+        }
     }
 
     fn enter_mini(&mut self, tx: &mut Tx) {
         if self.is_mini() || self.media.file.is_none() {
             return;
         }
+        self.bg_home = false;
+        self.home_drawer = None;
         self.panel = None;
-        self.preferences = false;
+        self.sidebar.close();
+        self.scrub = None;
+        self.adjusting_volume = false;
+        self.settings_ui.close_modal();
         self.playlist_picker = false;
+        self.omni_overlay = false;
         self.source_menu = false;
         self.playlist_modal = None;
         self.hover.clear();
 
-        let fallback_size = self.viewport.unwrap_or((992., 558.));
+        let fallback_size = self.viewport.unwrap_or_else(|| self.settings.startup_window_size());
         let handle = main_window();
         let placement = handle.as_ref().and_then(WindowHandle::placement);
         let scale = placement
@@ -1076,7 +1808,9 @@ impl Player {
             .filter(|&s| s > 0. && s.is_finite())
             .unwrap_or(f64::from(tx.scale()).max(1.));
         let restore = if let Some(p) = placement {
-            let (pos, sz) = p.restore.unwrap_or((p.position, p.content_size));
+            // Rune's frame request takes the client origin. Using the outer
+            // frame here shifts the window by a resize border on each return.
+            let (pos, sz) = p.restore.unwrap_or((p.content_position, p.content_size));
             let w = (f64::from(sz.0) / scale) as f32;
             let h = (f64::from(sz.1) / scale) as f32;
             let x = (f64::from(pos.0) / scale) as f32;
@@ -1102,19 +1836,11 @@ impl Player {
         } else {
             MiniMode::VideoPip
         };
-        self.mini_mode = mode;
-        self.pip = mode == MiniMode::VideoPip;
         self.pip_restore = Some(restore);
-        self.island.expanded = false;
-        self.island.audio_island_hovered = false;
-        self.island.audio_island_hover_w = 0.;
-        self.reset_volume_bar();
-        self.apply_mini_window(mode, tx);
+        self.switch_mini_mode(mode, tx);
         if mode == MiniMode::VideoPip {
             self.feedback(Feedback::Pip(true), 1.0, tx);
         }
-        self.reveal(tx);
-        tx.animated();
     }
 
     #[cfg(feature = "playback-test")]
@@ -1123,25 +1849,33 @@ impl Player {
     }
 
     fn exit_mini(&mut self, tx: &mut Tx) {
+        self.restore_main_window(self.settings.motion, tx);
+    }
+
+    fn restore_main_window(&mut self, animate_audio: bool, tx: &mut Tx) {
         if !self.is_mini() {
             return;
         }
+        tx.set_window_backdrop(self.settings.backdrop());
         let was_pip = self.mini_mode == MiniMode::VideoPip;
         let was_audio_island = self.mini_mode == MiniMode::AudioIsland;
         let reshaped = self.main_window_mini_shaped;
         self.mini_mode = MiniMode::None;
         self.pip = false;
         self.main_window_mini_shaped = false;
+        self.island.audio_drop_intent = None;
         self.island.audio_island_hovered = false;
+        self.island.audio_island_pointer_over = false;
         self.island.audio_island_hover_w = 0.;
         let restore = self.pip_restore.take();
 
-        if was_audio_island {
-            self.adjusting_volume = false;
-            self.reset_volume_bar();
-        }
+        self.adjusting_volume = false;
+        self.scrub = None;
+        self.reset_volume_bar();
         if let Some(overlay) = audio_overlay() {
-            if was_audio_island && self.settings.motion {
+            ui::desktop_backdrop::set_active(false);
+            overlay.release_keys();
+            if was_audio_island && animate_audio {
                 // Start restoring the player while the floating card folds back and fades.
                 overlay.update(|st, tx| {
                     st.reset_hover();
@@ -1167,22 +1901,35 @@ impl Player {
             if let Some(h) = main_window() {
                 h.set_always_on_top(false);
             }
-            tx.set_window_backdrop(self.settings.backdrop());
             tx.set_window_aspect_ratio(None);
             tx.set_window_size_limits(Some((400., 280.)), None);
             if let Some(r) = restore {
-                if let Some(frame) = r.frame {
-                    tx.set_window_frame(frame);
+                if let Some(mut frame) = r.frame {
+                    // Windows' maximized restore record has an outer origin.
+                    // Measure the normal border while the window is still PiP.
+                    if cfg!(target_os = "windows") && r.maximized
+                        && let Some(p) = main_window().and_then(|h| h.placement())
+                    {
+                        frame[0] += (p.content_position.0 - p.position.0) as f32 / p.scale as f32;
+                        frame[1] += (p.content_position.1 - p.position.1) as f32 / p.scale as f32;
+                    }
+                    self.place_video_frame(frame, tx);
                 } else {
                     tx.resize_window(r.size);
                 }
                 if r.full_screen {
                     tx.set_full_screen(true);
                 } else if r.maximized && !tx.window_maximized() {
-                    tx.toggle_maximized();
+                    // A Win32 frame request clears WS_MAXIMIZE. Queue zoom
+                    // after that request has established the restore bounds.
+                    if cfg!(target_os = "windows") && let Some(h) = main_window() {
+                        h.zoom();
+                    } else {
+                        tx.toggle_maximized();
+                    }
                 }
             } else {
-                tx.resize_window((992., 558.));
+                tx.resize_window(self.settings.startup_window_size());
             }
         }
         if self.media.loaded() {
@@ -1191,14 +1938,39 @@ impl Player {
             }
             self.reveal(tx);
         }
-        tx.animated();
+        if was_audio_island && animate_audio {
+            tx.animated();
+        } else {
+            tx.instant();
+        }
     }
 
     fn exit_pip(&mut self, tx: &mut Tx) {
         self.exit_mini(tx);
     }
 
+    fn playback_failed(&mut self, message: String, tx: &mut Tx) {
+        // The normal Home action may keep playing in the background. A failed
+        // open must instead release native window constraints before resetting UI.
+        self.remember_position();
+        self.restore_main_window(false, tx);
+        self.send(Command::Stop);
+        self.reset_view();
+        self.sidebar.close();
+        self.dragging = false;
+        self.queue = Queue::default();
+        self.error = Some(message.clone());
+        self.message(message, tx);
+        tx.set_full_screen(false);
+        tx.set_title("Player Land");
+        tx.instant();
+    }
+
     fn reset_view(&mut self) {
+        self.bg_home = false;
+        self.home_drawer = None;
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
         self.media = Snapshot::default();
         self.scrub = None;
         self.adjusting_volume = false;
@@ -1211,10 +1983,9 @@ impl Player {
         self.ab_loop = AbLoop::Off;
         self.controls = Controls::shown(0., self.settings.delay_ms);
         self.home_search = TextEdit::default();
-        self.preferences = false;
+        self.omni_overlay = false;
         self.playlist_picker = false;
-        self.clear_settings_search();
-        self.settings_dropdown = None;
+        self.settings_ui.reset();
         self.source_menu = false;
         self.playlist_modal = None;
         self.island = island::Island::default();
@@ -1228,6 +1999,70 @@ impl Player {
         self.lyric_view = ui::LyricView::default();
         self.lyrics_key = None;
         self.audio_palette_path = None;
+    }
+
+    pub(crate) fn observe_window_size(
+        &mut self,
+        width: f32,
+        height: f32,
+        maximized: bool,
+        full_screen: bool,
+        tx: &mut Tx,
+    ) {
+        if self.is_mini() || self.main_window_mini_shaped || maximized || full_screen || tx.window_maximized() {
+            return;
+        }
+        if main_window()
+            .and_then(|h| h.placement())
+            .is_some_and(|p| p.maximized || p.full_screen)
+        {
+            return;
+        }
+        if !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        let w = width.round() as u32;
+        let h = height.round() as u32;
+        if !(Settings::MIN_WINDOW_WIDTH..=Settings::MAX_WINDOW_WIDTH).contains(&w)
+            || !(Settings::MIN_WINDOW_HEIGHT..=Settings::MAX_WINDOW_HEIGHT).contains(&h)
+        {
+            return;
+        }
+        if self.settings.window_width != w || self.settings.window_height != h {
+            self.settings.window_width = w;
+            self.settings.window_height = h;
+            let due = tx.clock() + 0.35;
+            self.window_size_save_at = Some(due);
+            tx.wake_at(due);
+        }
+    }
+
+    pub(crate) fn flush_window_size(&mut self) {
+        if !self.is_mini()
+            && !self.main_window_mini_shaped
+            && let Some(p) = main_window().and_then(|h| h.placement())
+            && !p.maximized
+            && !p.full_screen
+        {
+            let scale = if p.scale > 0. && p.scale.is_finite() {
+                p.scale
+            } else {
+                1.
+            };
+            let w = (f64::from(p.content_size.0) / scale).round() as u32;
+            let h = (f64::from(p.content_size.1) / scale).round() as u32;
+            if (Settings::MIN_WINDOW_WIDTH..=Settings::MAX_WINDOW_WIDTH).contains(&w)
+                && (Settings::MIN_WINDOW_HEIGHT..=Settings::MAX_WINDOW_HEIGHT).contains(&h)
+                && (self.settings.window_width != w || self.settings.window_height != h)
+            {
+                self.settings.window_width = w;
+                self.settings.window_height = h;
+                self.window_size_save_at = Some(self.now);
+            }
+        }
+        if self.window_size_save_at.take().is_some() {
+            let _ = self.settings.save();
+        }
     }
 
     fn remember_position(&mut self) {
@@ -1245,8 +2080,10 @@ impl Player {
         }
     }
 
+    #[cfg(feature = "playback-test")]
     fn show_playlist(&mut self, tx: &mut Tx) {
-        self.library.source = library::HomeSource::Recent;
+        self.library.select_source(library::HomeSource::Recent);
+        self.home_drawer = Some(HomeDrawer::Recent);
         self.home(tx);
     }
 
@@ -1254,9 +2091,47 @@ impl Player {
         if self.is_mini() {
             self.exit_mini(tx);
         }
+        if self.settings.background_playback && self.media.loaded() {
+            // Keep active media running seamlessly in the background while navigating to Home,
+            // hosted inside the persistent Liquid Glass mini player island.
+            self.remember_position();
+            self.panel = None;
+            self.sidebar.close();
+            self.playlist_picker = false;
+            self.omni_overlay = false;
+            self.settings_ui.close_modal();
+            self.source_menu = false;
+            self.playlist_modal = None;
+            self.scrub = None;
+            self.adjusting_volume = false;
+            self.seek_hover = None;
+            self.island.bg_island_hovered = false;
+            self.island.bg_island_hover_w = 0.;
+            self.hover.clear();
+            self.dragging = false;
+            self.bg_home = true;
+            self.sync_sampling();
+            self.library.rescan();
+            tx.set_full_screen(false);
+            tx.set_title(format!("{} · Player Land", self.name()));
+            if self.settings.motion {
+                tx.animated();
+            } else {
+                tx.instant();
+            }
+        } else {
+            self.stop_background(tx);
+        }
+    }
+
+    pub(crate) fn stop_background(&mut self, tx: &mut Tx) {
+        if self.is_mini() {
+            self.exit_mini(tx);
+        }
         self.remember_position();
         // Keep the displayed GPU frame alive across Stop without reading its pixels back.
-        let returning = if self.media.loaded()
+        let returning = if !self.bg_home
+            && self.media.loaded()
             && let Some(file) = self.media.file.as_deref()
             && let Some(frame) = self.surface.latest_video_frame()
         {
@@ -1270,8 +2145,10 @@ impl Player {
         } else {
             None
         };
+        let keep_drawer = if self.bg_home { self.home_drawer } else { None };
         self.send(Command::Stop);
         self.reset_view();
+        self.home_drawer = keep_drawer;
         self.return_frame = returning;
         self.library.rescan();
         if self.library.source == library::HomeSource::Recent
@@ -1289,16 +2166,101 @@ impl Player {
         }
     }
 
+    pub(crate) fn sidebar_open(&self) -> bool {
+        self.sidebar.is_open() || self.panel == Some(Panel::Chapters)
+    }
+
+    pub(crate) fn toggle_sidebar_pinned(&mut self, tx: &mut Tx) {
+        if self.panel == Some(Panel::Chapters) {
+            self.close_sidebar(tx);
+        } else {
+            self.show(Panel::Chapters);
+            self.expand(tx);
+            tx.animated();
+        }
+    }
+
+    pub(crate) fn promote_sidebar_pinned(&mut self, tx: &mut Tx) {
+        if self.sidebar.is_peek() {
+            self.sidebar.promote_to_pinned();
+            self.panel = Some(Panel::Chapters);
+            self.expand(tx);
+            tx.animated();
+        }
+    }
+
+    pub(crate) fn close_sidebar(&mut self, tx: &mut Tx) {
+        let was_open = self.sidebar_open();
+        self.sidebar.close();
+        if self.panel == Some(Panel::Chapters) {
+            self.panel = None;
+        }
+        self.hover.clear();
+        if was_open {
+            tx.animated();
+        }
+    }
+
+    pub(crate) fn select_sidebar_source(&mut self, src: ui::SidebarSource, tx: &mut Tx) {
+        self.sidebar.source = src;
+        self.sidebar.tab = ui::SidebarTab::Playlist;
+        self.sidebar.switcher_open = false;
+        self.sidebar.search = TextEdit::default();
+        if let ui::SidebarSource::Playlist(idx) = src {
+            self.library.select_source(library::HomeSource::Playlist(idx));
+        }
+        self.hover.clear();
+        tx.animated();
+    }
+
+    pub(crate) fn open_from_sidebar(
+        &mut self,
+        path: PathBuf,
+        playlist_idx: Option<usize>,
+        tx: &mut Tx,
+    ) {
+        let queue_seed = if let Some(idx) = playlist_idx {
+            self.library.select_source(library::HomeSource::Playlist(idx));
+            let items: Vec<PathBuf> = self
+                .library
+                .playlist_media
+                .iter()
+                .map(|m| m.path.clone())
+                .collect();
+            let label = self.library.playlists.get(idx).map(|p| p.name.clone());
+            Some((items, label))
+        } else if self.library.recent.len() > 1 {
+            let items: Vec<PathBuf> = self
+                .library
+                .recent
+                .iter()
+                .map(|r| r.path.clone())
+                .collect();
+            Some((items, Some("最近播放".into())))
+        } else {
+            None
+        };
+        self.sidebar.source = ui::SidebarSource::Queue;
+        self.open_internal(path, queue_seed, tx);
+    }
+
     fn open_playlist_picker(&mut self, tx: &mut Tx) {
         if self.is_mini() {
             self.exit_mini(tx);
         }
-        self.panel = None;
-        self.preferences = false;
+        self.settings_ui.close_modal();
         self.playlist_modal = None;
+        self.omni_overlay = false;
+        self.playlist_picker = false;
         self.source_menu = false;
-        self.home_search = TextEdit::default();
-        self.playlist_picker = true;
+        self.panel = Some(Panel::Chapters);
+        self.sidebar.source = match self.library.source {
+            library::HomeSource::Recent => ui::SidebarSource::Recent,
+            library::HomeSource::Playlist(idx) => ui::SidebarSource::Playlist(idx),
+        };
+        self.sidebar.open_pinned();
+        self.sidebar.switcher_open = true;
+        self.expand(tx);
         self.hover.clear();
         tx.animated();
     }
@@ -1320,7 +2282,21 @@ impl Player {
     fn open_playlist_modal(&mut self, tx: &mut Tx) {
         self.source_menu = false;
         self.hover.clear();
+        self.home_search = TextEdit::default();
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
         self.playlist_modal = Some(PlaylistDraft::default());
+        self.home_drawer = Some(HomeDrawer::NewPlaylist);
+        if !self.showing_home() {
+            if self.is_mini() {
+                self.exit_mini(tx);
+            }
+            self.sidebar.close();
+            self.panel = None;
+            self.settings_ui.close_modal();
+            self.playlist_picker = false;
+            self.omni_overlay = true;
+        }
         tx.focus_when_shown("playlist-name-input", false);
         tx.animated();
     }
@@ -1331,6 +2307,9 @@ impl Player {
         };
         self.source_menu = false;
         self.hover.clear();
+        self.home_search = TextEdit::default();
+        self.home_search_scope = ui::SearchScope::All;
+        self.home_search_idx = 0;
         let mut name = TextEdit::new(&pl.name);
         name.set_caret(pl.name.len());
         self.playlist_modal = Some(PlaylistDraft {
@@ -1343,12 +2322,43 @@ impl Player {
             source_picker_open: false,
             error: None,
         });
+        self.home_drawer = Some(HomeDrawer::NewPlaylist);
+        if !self.showing_home() {
+            if self.is_mini() {
+                self.exit_mini(tx);
+            }
+            self.sidebar.close();
+            self.panel = None;
+            self.settings_ui.close_modal();
+            self.playlist_picker = false;
+            self.omni_overlay = true;
+        }
         tx.focus_when_shown("playlist-name-input", false);
         tx.animated();
     }
 
     fn close_playlist_modal(&mut self, tx: &mut Tx) {
+        let was_editing = self
+            .playlist_modal
+            .as_ref()
+            .and_then(|d| d.editing)
+            .is_some();
         self.playlist_modal = None;
+        if self.showing_home() {
+            if self.home_drawer == Some(HomeDrawer::NewPlaylist) {
+                self.home_drawer = if was_editing {
+                    Some(HomeDrawer::Playlist)
+                } else {
+                    None
+                };
+            }
+        } else {
+            self.home_drawer = None;
+            self.omni_overlay = false;
+            if self.media.loaded() {
+                self.reveal(tx);
+            }
+        }
         self.hover.clear();
         tx.animated();
     }
@@ -1466,8 +2476,20 @@ impl Player {
                 .create_playlist(draft.name.text.clone(), draft.folders, draft.files)
         };
         self.home_search = TextEdit::default();
+        self.home_search_idx = 0;
         self.covers.clear();
         self.hover.clear();
+        if self.showing_home() {
+            self.home_drawer = Some(HomeDrawer::Playlist);
+        } else {
+            self.omni_overlay = false;
+            self.home_drawer = None;
+            self.sidebar.source = ui::SidebarSource::Playlist(idx);
+            self.sidebar.tab = ui::SidebarTab::Playlist;
+            self.sidebar.open_pinned();
+            self.panel = Some(Panel::Chapters);
+            self.expand(tx);
+        }
         if let Some(pl) = self.library.playlists.get(idx) {
             let verb = if edited.is_some() { "已更新" } else { "已创建" };
             self.message(format!("{verb}播放列表 · {}", pl.name), tx);
@@ -1877,7 +2899,9 @@ impl Player {
 
     fn sync_sampling(&self) {
         if self.media.loaded() {
-            self.send(Command::MusicMeter(self.settings.motion && self.is_audio_media()));
+            self.send(Command::MusicMeter(
+                self.settings.motion && (self.is_audio_media() || self.has_background_playback()),
+            ));
         }
         if let Some(video) = &self.video {
             let enabled = self.media.loaded() && self.settings.accent == Accent::Video;
@@ -1927,15 +2951,29 @@ impl Player {
     fn show(&mut self, panel: Panel) {
         self.seek_hover = None;
         self.hover.clear();
-        self.panel = if self.panel == Some(panel) {
-            None
+        if panel == Panel::Chapters {
+            if self.panel == Some(Panel::Chapters) {
+                self.panel = None;
+                self.sidebar.close();
+            } else {
+                self.panel = Some(Panel::Chapters);
+                self.sidebar.open_pinned();
+            }
         } else {
-            Some(panel)
-        };
+            self.sidebar.close();
+            self.panel = if self.panel == Some(panel) {
+                None
+            } else {
+                Some(panel)
+            };
+        }
     }
 
     fn toggle(&mut self, _tx: &mut Tx) {
-        self.panel = None;
+        self.voice_paused_playback = false;
+        if self.panel != Some(Panel::Chapters) {
+            self.panel = None;
+        }
         if self.media.loaded() {
             self.send(Command::TogglePause);
         }
@@ -2101,7 +3139,10 @@ impl Player {
         if let Some(pt) = press {
             self.pointer = Some(pt);
         }
-        if self.panel.take().is_some() || !self.controls.visible() {
+        if self.sidebar_open() {
+            self.close_sidebar(tx);
+            self.reveal(tx);
+        } else if self.panel.take().is_some() || !self.controls.visible() {
             if !self.controls.visible()
                 && let (Some((x, y)), Some((w, h))) = (press, self.viewport)
                 && self.in_island_zone(x, y, w, h)
@@ -2116,6 +3157,10 @@ impl Player {
     }
 
     fn update_playback(&mut self, next: Snapshot, tx: &mut Tx) -> bool {
+        if let Phase::Failed(error) = next.phase {
+            self.playback_failed(format!("无法播放 · {error}"), tx);
+            return true;
+        }
         let lyric_changed = self.lyrics.current.as_ref().is_some_and(|lyrics| {
             lyrics.position_at(self.media.time) != lyrics.position_at(next.time)
         });
@@ -2238,7 +3283,11 @@ impl Player {
             tx.animated();
             return;
         }
-        self.updater.start_check(manual, self.wake.clone());
+        self.updater.start_check(
+            manual,
+            self.settings.experimental_mode,
+            self.wake.clone(),
+        );
         tx.animated();
     }
 
@@ -2252,14 +3301,25 @@ impl Player {
         self.now = now;
         if !self.updater.startup_checked && self.wake.is_some() {
             self.updater.startup_checked = true;
-            self.updater.start_check(false, self.wake.clone());
+            self.updater.start_check(
+                false,
+                self.settings.experimental_mode,
+                self.wake.clone(),
+            );
         }
+        let prev_exp_rem = self.settings_ui.exp_unlock_remaining_secs(now - f64::from(dt));
+        let cur_exp_rem = self.settings_ui.exp_unlock_remaining_secs(now);
+        let exp_countdown_changed = self.settings_ui.exp_unlock_modal && prev_exp_rem != cur_exp_rem;
         let decode_covers =
-            self.media.file.is_none() || self.playlist_picker || self.is_audio_media();
-        let mut dirty = self
-            .wake
-            .as_ref()
-            .is_some_and(|wake| self.covers.poll(wake, decode_covers));
+            self.showing_home() || self.playlist_picker || self.sidebar_open() || self.is_audio_media();
+        let mut dirty = exp_countdown_changed
+            || self
+                .wake
+                .as_ref()
+                .is_some_and(|wake| self.covers.poll(wake, decode_covers));
+        if self.settings_ui.exp_unlock_modal && cur_exp_rem > 0 {
+            tx.wake_after(std::time::Duration::from_millis(200));
+        }
         if let Some(ev) = self.updater.poll() {
             match ev {
                 updater::UpdateEvent::Available(_) | updater::UpdateEvent::Progress => {
@@ -2284,6 +3344,121 @@ impl Player {
         if self.lyrics.poll() {
             tx.animated();
             dirty = true;
+        }
+        let voice_events = self.voice.poll();
+        if !voice_events.is_empty() {
+            for ev in voice_events {
+                match ev {
+                    voice::VoiceEvent::DownloadProgress
+                    | voice::VoiceEvent::SessionChanged
+                    | voice::VoiceEvent::TestFinished => {
+                        tx.animated();
+                    }
+                    voice::VoiceEvent::Installed {
+                        version,
+                        from_local,
+                    } => {
+                        self.settings_ui.sync_voice_inputs(&self.voice.config);
+                        if !self.settings.voice_input_enabled {
+                            let next = Settings {
+                                voice_input_enabled: true,
+                                ..self.settings
+                            };
+                            self.apply_settings(next, tx);
+                        }
+                        let msg = if from_local {
+                            format!("已从本地 experimental 目录安装语音输入模块 v{version}")
+                        } else {
+                            format!("已安装语音输入模块 v{version}，填入 API 配置即可使用")
+                        };
+                        self.message(msg, tx);
+                        tx.animated();
+                    }
+                    voice::VoiceEvent::DictationFailed(err) => {
+                        self.resume_voice_paused_playback();
+                        self.restore_voice_search(tx);
+                        if !err.is_empty() {
+                            self.message(err, tx);
+                        }
+                    }
+                    voice::VoiceEvent::InstallFailed(err) => {
+                        self.message(err, tx);
+                        tx.animated();
+                    }
+                    voice::VoiceEvent::Partial { target, text } => match target {
+                        voice::VoiceTarget::HomeSearch => {
+                            self.home_search = TextEdit::new(&text);
+                            self.home_search_idx = 0;
+                            if self.home_drawer == Some(HomeDrawer::NewPlaylist) {
+                                self.playlist_modal = None;
+                                self.home_drawer = None;
+                            }
+                            self.hover.clear();
+                            tx.animated();
+                        }
+                        voice::VoiceTarget::AudioIslandSearch => {
+                            self.island.audio_island_search = TextEdit::new(&text);
+                            self.island.audio_island_search_idx = 0;
+                            if let Some(ov) = audio_overlay() {
+                                let text_clone = text.clone();
+                                ov.update(move |st, otx| {
+                                    st.search_open = true;
+                                    st.hovered = true;
+                                    st.search = TextEdit::new(&text_clone);
+                                    st.search_idx = 0;
+                                    otx.animated();
+                                });
+                            }
+                            tx.animated();
+                        }
+                    },
+                    voice::VoiceEvent::Transcribed { target, text } => {
+                        self.voice_pre_text = None;
+                        self.resume_voice_paused_playback();
+                        match target {
+                            voice::VoiceTarget::HomeSearch => {
+                                self.home_search = TextEdit::new(&text);
+                                self.home_search_idx = 0;
+                                if self.home_drawer == Some(HomeDrawer::NewPlaylist) {
+                                    self.playlist_modal = None;
+                                    self.home_drawer = None;
+                                }
+                                self.hover.clear();
+                                tx.focus_when_shown("home-search", false);
+                                tx.animated();
+                            }
+                            voice::VoiceTarget::AudioIslandSearch => {
+                                self.island.audio_island_search = TextEdit::new(&text);
+                                self.island.audio_island_search_idx = 0;
+                                if let Some(ov) = audio_overlay() {
+                                    let text_clone = text.clone();
+                                    ov.update(move |st, otx| {
+                                        st.search_open = true;
+                                        st.hovered = true;
+                                        st.search = TextEdit::new(&text_clone);
+                                        st.search_idx = 0;
+                                        otx.focus_when_shown("audio-island-search", false);
+                                        otx.animated();
+                                    });
+                                }
+                                tx.animated();
+                            }
+                        }
+                    }
+                }
+            }
+            dirty = true;
+        }
+        if self.voice_wave.update(
+            self.voice.session,
+            self.voice.live_level(),
+            dt,
+            self.settings.motion,
+        ) {
+            dirty = true;
+            if self.settings.motion {
+                tx.wake_after(std::time::Duration::from_millis(8));
+            }
         }
         if let Some(import_res) = self.eq_store.take_import_result() {
             let target = self
@@ -2318,11 +3493,10 @@ impl Player {
                 }
                 video::Status::NoColor(e) => self.message(e, tx),
                 video::Status::Failed(e) => {
-                    self.home(tx);
+                    self.playback_failed(format!("视频渲染失败 · {e}"), tx);
                     self.ready = false;
                     self.video = None;
                     self.engine = None;
-                    self.error = Some(format!("视频渲染失败 · {e}"));
                 }
             }
             dirty = true;
@@ -2333,18 +3507,23 @@ impl Player {
             && self.media.file.is_some()
             && (update.state.file == self.media.file || matches!(update.state.phase, Phase::Failed(_)))
         {
-            if let Phase::Failed(e) = update.state.phase {
-                self.reset_view();
-                self.error = Some(format!("无法播放 · {e}"));
-                tx.set_full_screen(false);
-                tx.set_title("Player Land");
-                dirty = true;
-            } else {
-                dirty |= self.update_playback(update.state, tx);
+            dirty |= self.update_playback(update.state, tx);
+            if self.media.file.is_some() {
                 if let Some(msg) = update.warning {
                     self.message(format!("操作失败 · {msg}"), tx);
                 }
-                dirty |= self.controls.visible() || self.is_audio_media() || self.toast.is_some();
+                dirty |= (!self.showing_home() && self.controls.visible())
+                    || self.is_audio_media()
+                    || self.has_background_playback()
+                    || self.toast.is_some();
+            }
+        }
+        if let Some(due) = self.window_size_save_at {
+            if now >= due {
+                self.window_size_save_at = None;
+                let _ = self.settings.save();
+            } else {
+                tx.wake_at(due);
             }
         }
         if let Some((_, due)) = &self.toast {
@@ -2362,28 +3541,41 @@ impl Player {
             && self.media.loaded()
         {
             let palette = palette::extract(&sample.pixels[..]);
+            self.last_music_hue = palette::hue_degrees(palette.accent).or(self.last_music_hue);
             if self.media.playing() {
                 self.adaptive.sample(palette, now);
             } else {
                 self.adaptive.set_target(palette, now);
             }
-            dirty |= self.controls.visible();
+            dirty |= self.controls.visible() || self.has_background_playback();
         }
         dirty |= self.sync_audio_palette(now);
-        if self.is_audio_media() && self.settings.motion {
-            let signal = if self.media.playing() {
+        if (self.is_audio_media() || self.has_background_playback()) && self.settings.motion {
+            let mut signal = if self.media.playing() {
                 self.media.music
             } else {
                 Default::default()
             };
+            // Keep video background aurora gently breathing with live frame colors even on
+            // silent or dialogue-quiet scenes; settles cleanly to 0 when paused.
+            if self.has_background_playback()
+                && !self.is_audio_media()
+                && self.media.playing()
+                && signal.energy < 0.28
+            {
+                signal.energy = 0.34;
+                signal.bands = [0.28, 0.34, 0.30, 0.26, 0.32, 0.36, 0.30, 0.28, 0.32, 0.26];
+            }
             if self.music_light.advance(dt, signal) {
                 dirty = true;
-                tx.wake_after(std::time::Duration::from_millis(24));
+                tx.wake_after(std::time::Duration::from_millis(16));
             }
         } else {
             self.music_light = Default::default();
         }
-        if (self.controls.visible() || self.is_audio_media())
+        if ((!self.showing_home() && self.controls.visible())
+            || self.is_audio_media()
+            || (self.has_background_playback() && self.media.playing()))
             && self.settings.motion
             && self.settings.accent == Accent::Video
             && self.adaptive.animating(now)
@@ -2401,9 +3593,17 @@ impl Player {
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let mut quiet = false;
         match &event.key {
+            Key::Escape if self.voice.is_busy() => {
+                self.cancel_voice_dictation(tx);
+                return true;
+            }
             Key::Escape if self.updater.expanded => {
                 self.updater.expanded = false;
                 tx.animated();
+                return true;
+            }
+            Key::Escape if self.context_menu.is_some() => {
+                self.close_context_menu(tx);
                 return true;
             }
             Key::Escape if self.playlist_modal.is_some() => {
@@ -2416,10 +3616,10 @@ impl Player {
                 return true;
             }
             Key::Function(2) => {
-                self.appearance(!self.preferences, tx);
+                self.appearance(!self.settings_ui.is_open(), tx);
                 return true;
             }
-            _ if self.preferences => return self.settings_key(event, tx),
+            _ if self.settings_ui.is_open() => return self.settings_key(event, tx),
             Key::Command('o') if self.playlist_picker => {
                 self.browse(false, tx);
                 return true;
@@ -2445,23 +3645,80 @@ impl Player {
                 return true;
             }
             _ if self.playlist_picker => return false,
+            Key::Command('o') if self.omni_overlay => {
+                self.browse(false, tx);
+                return true;
+            }
+            Key::Command('f') if self.omni_overlay => {
+                tx.focus_when_shown("home-search", true);
+                return true;
+            }
+            Key::Escape if self.omni_overlay && !self.home_search.text.is_empty() => {
+                self.clear_home_search(tx);
+                return true;
+            }
+            Key::Escape if self.omni_overlay => {
+                self.close_omni_overlay(tx);
+                return true;
+            }
+            _ if self.omni_overlay => return false,
             Key::Command('o') => self.browse(false, tx),
-            Key::Command('w') if self.media.file.is_some() => self.home(tx),
+            Key::Command('w') if !self.showing_home() && self.media.file.is_some() => self.home(tx),
+            Key::Command('f') if !self.showing_home() && self.media.file.is_some() => {
+                self.open_omni_overlay(tx);
+                return true;
+            }
             Key::Escape if self.source_menu => {
                 self.source_menu = false;
                 self.hover.clear();
                 tx.animated();
             }
-            Key::Command('f') if self.media.file.is_none() => {
+            Key::Command('f') if self.showing_home() => {
                 self.source_menu = false;
                 self.hover.clear();
                 tx.focus_when_shown("home-search", true);
             }
-            Key::Escape if self.media.file.is_none() && !self.home_search.text.is_empty() => {
+            Key::Escape if self.showing_home() && !self.home_search.text.is_empty() => {
                 self.clear_home_search(tx);
             }
-            Key::Escape if tx.focused() == Some("home-search") => tx.blur(),
-            Key::Escape if self.media.file.is_some() && !self.media.loaded() => self.home(tx),
+            Key::Escape if self.showing_home() && self.home_drawer.is_some() => {
+                self.close_home_drawer(tx);
+            }
+            Key::Escape if self.showing_home() && tx.focused() == Some("home-search") => {
+                tx.blur();
+            }
+            Key::Media(MediaKey::PlayPause) if self.has_background_playback() => {
+                self.toggle(tx);
+                return true;
+            }
+            Key::Media(MediaKey::Previous) if self.has_background_playback() => {
+                self.prev_video(tx);
+                return true;
+            }
+            Key::Media(MediaKey::Next) if self.has_background_playback() => {
+                self.next_video(tx);
+                return true;
+            }
+            Key::Text(s)
+                if s == " "
+                    && self.has_background_playback()
+                    && tx.focused() != Some("home-search") =>
+            {
+                self.toggle(tx);
+                return true;
+            }
+            Key::Text(s)
+                if s.eq_ignore_ascii_case("p")
+                    && self.has_background_playback()
+                    && tx.focused() != Some("home-search") =>
+            {
+                self.toggle_mini(tx);
+                return true;
+            }
+            _ if self.showing_home() => return false,
+            Key::Escape if self.media.file.is_some() && !self.media.loaded() => {
+                self.stop_background(tx);
+            }
             _ if !self.media.loaded() => return false,
             Key::Tab if !self.controls.visible() || !self.island.expanded => {
                 self.expand(tx);
@@ -2509,9 +3766,11 @@ impl Player {
             }
             Key::Text(s) if s.eq_ignore_ascii_case("f") => {
                 if self.is_mini() {
-                    self.exit_mini(tx);
+                    self.restore_main_window(false, tx);
+                    tx.set_full_screen(true);
+                } else {
+                    tx.toggle_full_screen();
                 }
-                tx.toggle_full_screen();
             }
             Key::Text(s) if s.eq_ignore_ascii_case("p") => {
                 self.toggle_mini(tx);
@@ -2552,6 +3811,11 @@ impl Player {
                 self.set_speed(1., tx);
                 quiet = true;
             }
+            Key::Text(s) if s.eq_ignore_ascii_case("c") => {
+                if !self.is_mini() {
+                    self.toggle_sidebar_pinned(tx);
+                }
+            }
             Key::Text(s) if s.eq_ignore_ascii_case("s") => {
                 if !self.is_mini() {
                     self.expand(tx);
@@ -2573,7 +3837,15 @@ impl Player {
                 }
             }
             Key::Escape => {
-                if self.panel.take().is_some() {
+                if self.sidebar.switcher_open {
+                    self.sidebar.switcher_open = false;
+                    tx.animated();
+                } else if self.sidebar_open() && !self.sidebar.search.text.is_empty() {
+                    self.sidebar.search = TextEdit::default();
+                    tx.animated();
+                } else if self.sidebar_open() {
+                    self.close_sidebar(tx);
+                } else if self.panel.take().is_some() {
                     tx.animated();
                 } else if self.is_mini() {
                     self.exit_mini(tx);
@@ -2583,7 +3855,7 @@ impl Player {
             }
             _ => return false,
         }
-        if self.media.loaded() {
+        if !self.showing_home() && self.media.loaded() {
             if quiet && self.settings.quiet_keys {
                 self.peek(tx);
             } else {
@@ -2602,10 +3874,11 @@ fn main() {
         playback_test::native_player();
         return;
     }
+    let initial_settings = Settings::initial();
     let mut app = player_window(
         AppSpec::new(
             "Player Land",
-            (992., 558.),
+            initial_settings.startup_window_size(),
             || Player::new(std::env::args_os().nth(1).map(PathBuf::from)),
             ui::view,
         ),
@@ -2618,19 +3891,29 @@ fn main() {
             (ui::AUDIO_OVERLAY_W, ui::AUDIO_OVERLAY_H),
             ui::audio_overlay_view,
         )
+        .compositor(rune::compose::StatelessCompositor::new(
+            ui::LiquidGlassCompositor::new_desktop(),
+        ))
         .edge(ScreenEdge::Top)
         .margin(2.0)
         .align(Align::Center)
         .poll(ui::audio_overlay_poll)
         .options(OverlayOptions {
             input: OverlayInput::Regions,
-            keys: KeyPolicy::None,
+            keys: KeyPolicy::OnDemand,
             ..Default::default()
         })
         .animate_reveal(),
         ui::AudioOverlayState::default(),
     );
     store_audio_overlay(overlay);
+    ui::desktop_backdrop::set_on_frame(|| {
+        if let Some(ov) = audio_overlay() {
+            ov.update(|st, _| {
+                st.backdrop_gen = st.backdrop_gen.wrapping_add(1);
+            });
+        }
+    });
     app.run();
 }
 
@@ -2645,8 +3928,21 @@ fn player_window(
     spec.fonts = system_font::FONTS;
     spec.families = system_font::families();
     App::new(spec)
+        .effect_compositor(ui::LiquidGlassCompositor::new())
+        .prewarm_effects(
+            rune::PrewarmEffects::ISOLATION
+                | rune::PrewarmEffects::LAYER_BLUR
+                | rune::PrewarmEffects::BACKDROP_BLUR
+                | rune::PrewarmEffects::AFFINE
+                | rune::PrewarmEffects::MASK
+                | rune::PrewarmEffects::SCROLL_FADE_BLUR,
+        )
+        .prewarm_shaders(ui::prewarm_shader_specs())
         .on_window(|handle| store_main_window(handle.clone()))
-        .on_close(|s, _| s.remember_position())
+        .on_close(|s, _| {
+            s.remember_position();
+            s.flush_window_size();
+        })
         .tab_visits_controls(true)
         .titlebar(Titlebar::new(48.).controls(false))
         .window_options(WindowOptions::default().transparent(true))

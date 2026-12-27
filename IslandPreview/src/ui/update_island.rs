@@ -1,15 +1,9 @@
-//! Top-bar Dynamic Update Island:
-//! Directly reuses the playback Dynamic Island's frosted translucent glass material
-//! (`transport::glass`), 12-o'clock clockwise perimeter progress ring (`transport::outline_for`),
-//! and expressive spring physics so the update pill pops out elastically in place, morphs
-//! fluidly into the scrollable changelog card, and displays a live perimeter progress ring
-//! even when collapsed to background download.
+//! The collapsed update island shows download status as text. The expanded card includes a progress bar.
 
 use super::*;
 use crate::updater::{
     CURRENT_VERSION, DownloadState, format_bytes_short, format_release_notes,
 };
-use rune::canvas;
 
 /// Returns `(optional_click_outside_scrim, persistent_update_island)`.
 /// Keeping both as siblings on `root` preserves `key("update-island")` across collapsed <->
@@ -22,8 +16,13 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
 
     let expanded = s.updater.expanded;
     let dl = &s.updater.download;
+    let is_rc = rel.is_prerelease;
     let ct = theme.compact_scale();
-    let accent = theme.accent;
+    let accent = if is_rc {
+        Color::srgb(0xf59e0b)
+    } else {
+        theme.accent
+    };
     let accent_luma = 0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b;
     let on_accent = if accent_luma > 0.42 {
         ink()
@@ -33,9 +32,9 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
 
     // Exact playback Dynamic Island spring curves (lively bloom on expand, taut settle on collapse).
     let morph_spring = if expanded {
-        Spring::new(0.42, 0.22)
+        music_island::EXPAND
     } else {
-        Spring::new(0.38, 0.22)
+        music_island::COLLAPSE
     };
 
     // Collapsed capsule geometry (centered in the 54pt top bar).
@@ -53,6 +52,8 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
         DownloadState::Idle => (
             if rel.is_patch {
                 "发现补丁更新".to_owned()
+            } else if is_rc {
+                "候选版更新".to_owned()
             } else {
                 "发现新版本".to_owned()
             },
@@ -62,7 +63,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
     let pill_label = format!("{pill_prefix} {pill_badge}");
     let pill_text_w =
         rune::text::advance(&pill_label, ct.ty_sub_strong().features("'tnum' 1")).ceil();
-    let pill_w = (pill_text_w + 48.).clamp(156., (w - 300.).max(156.));
+    let pill_w = (pill_text_w + 54.).clamp(162., (w - 300.).max(162.));
     let pill_h = 32.0_f32;
 
     // Expanded changelog card geometry (morphs straight out of the top-bar capsule).
@@ -125,25 +126,19 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
             + 32.))
         .max(68.);
 
-    let (box_w, box_h, box_y, radius) = if expanded {
-        (card_w, card_h, 11.0_f32, 22.0_f32)
+    let (box_w, box_h, box_y) = if expanded {
+        (card_w, card_h, 11.0_f32)
     } else {
-        (pill_w, pill_h, 11.0_f32, pill_h * 0.5)
+        (pill_w, pill_h, 11.0_f32)
     };
     let box_x = ((w - box_w) * 0.5).floor();
 
     let inner = if !expanded {
-        let dot_color = if matches!(dl, DownloadState::Failed(_)) {
+        let badge_color = if matches!(dl, DownloadState::Failed(_)) {
             Color::srgb(0xff7b72)
         } else {
             accent
         };
-        let dot = el()
-            .size(7., 7.)
-            .radius(3.5)
-            .fill(dot_color)
-            .shadow(0., 6., dot_color.alpha(0.72));
-
         let mut pill_body = row()
             .key("update-island-pill-body")
             .size(pill_w, pill_h)
@@ -156,25 +151,25 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
                 row()
                     .gap(7.)
                     .center_y()
-                    .child(dot)
+                    .child(icon(if is_rc { &FLASK } else { &INFO }, 13.).color(badge_color))
                     .child(
                         row()
                             .gap(5.)
                             .center_y()
                             .child(
                                 styled_text(pill_prefix, ct.ty_sub())
-                                    .color(white().alpha(0.88)),
+                                    .color(white().alpha(0.90)),
                             )
                             .child(
                                 styled_text(
                                     pill_badge,
                                     ct.ty_sub_strong().features("'tnum' 1"),
                                 )
-                                .color(dot_color),
+                                .color(badge_color),
                             ),
                     ),
             )
-            .child(icon(&CHEVRON_DOWN, 11.5).color(white().alpha(0.62)));
+            .child(icon(&CHEVRON_DOWN, 11.5).color(white().alpha(0.64)));
         if theme.motion {
             pill_body = pill_body
                 .transition(Transition::opacity())
@@ -182,20 +177,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
                 .enter_delay(0.05);
         }
 
-        // Exact playback Dynamic Island perimeter progress ring around the collapsed capsule
-        // while downloading / extracting / restarting so progress stays unmistakable at a glance!
-        let mut pill_stage = el().w_full().h_full().center().child(pill_body);
-        if dl.is_active() {
-            let frac = dl.fraction().unwrap_or(0.18).clamp(0.02, 1.0);
-            let ring_shape = transport::outline_for(pill_w, pill_h, accent).drawn(frac);
-            pill_stage = pill_stage.child(
-                canvas(ring_shape)
-                    .key("update-island-ring")
-                    .absolute(0., 0.)
-                    .size(pill_w, pill_h),
-            );
-        }
-        pill_stage
+        el().size(pill_w, pill_h).center().child(pill_body)
     } else {
         let version_badge_text = if rel.is_patch {
             format!("{} 补丁", rel.tag)
@@ -213,16 +195,13 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
         let mut header_left = row()
             .gap(8.)
             .center_y()
-            .child(
-                el().size(8., 8.)
-                    .radius(4.)
-                    .fill(accent)
-                    .shadow(0., 7., accent.alpha(0.75)),
-            )
+            .child(icon(if is_rc { &FLASK } else { &INFO }, 14.5).color(accent))
             .child(
                 styled_text(
                     if rel.is_patch {
                         "发现补丁更新"
+                    } else if is_rc {
+                        "候选版更新"
                     } else {
                         "发现新版本"
                     },
@@ -305,6 +284,7 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
             .fill(white().alpha(0.06))
             .border(1., white().alpha(0.10))
             .scroll(ScrollSpec::default())
+            .scroll_edge_fade(14.)
             .child(notes_col);
 
         // Live in-app download & install progress bar (zero browser jump).
@@ -493,11 +473,56 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
 
     // Directly reuse `transport::glass(theme)` so the Update Island shares the exact
     // frosted translucent grey-black glass material of our signature Playback Dynamic Island!
+    // Constant 22pt radius: at collapsed `36pt` height, `min(22, 18) == 18pt` (exact pill),
+    // and at expanded card height it stays `22pt` with zero corner jump; clip `inner` directly
+    // so `island` never creates an offscreen backdrop root hiding the stage from `glisse_glass`.
+    let morph_r = 22.;
+    let morph_motion = theme.motion.then_some(Curve::Spring(morph_spring));
+    let mut clipped_inner = el()
+        .key("update-content-clip")
+        .absolute(0., 0.)
+        .size(box_w, box_h)
+        .radius(morph_r)
+        .clip_rounded(morph_r)
+        .child(inner);
+    if let Some(curve) = morph_motion {
+        clipped_inner = clipped_inner.frame_motion(curve);
+    }
+    let flow_gain = (s.settings.glass_tuning.flow as f32 / 100.0).clamp(0.0, 2.0);
+    let mut rim_flow = el()
+        .key("update-rim-flow")
+        .absolute(0., 0.)
+        .size(box_w, box_h)
+        .radius(morph_r)
+        .shader(
+            rune::ElementShader::new(voice_wave::shader_spec())
+                .uniform_vec4([
+                    box_w,
+                    box_h,
+                    if is_rc { 1.0 } else { 0.0 },
+                    if expanded { 1.0 } else { 0.0 },
+                ])
+                .uniform_vec4([
+                    if dl.is_active() { 1.0 } else { 0.0 },
+                    0.0,
+                    accent.r,
+                    accent.g,
+                ])
+                .uniform_vec4([accent.b, 2.0, morph_r, flow_gain])
+                .uniform_vec4([0.0, 0.0, 0.0, 0.0])
+                .clock(theme.motion),
+        );
+    if let Some(curve) = morph_motion {
+        rim_flow = rim_flow.frame_motion(curve);
+    }
+
     let mut island = transport::glass(theme)
         .key("update-island")
         .role(if expanded { "dialog" } else { "button" })
         .label(if expanded {
             format!("更新内容 {}", rel.tag)
+        } else if is_rc {
+            format!("发现候选版本 {}，点击查看更新内容", rel.tag)
         } else {
             format!("发现新版本 {}，点击查看更新内容", rel.tag)
         })
@@ -505,15 +530,30 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
         .focus_ring(1.5, 1., accent)
         .absolute(box_x, box_y)
         .size(box_w, box_h)
-        .radius(radius)
-        .continuous_corners()
-        .clip_rounded(radius)
+        .radius(morph_r)
         .shadow(
             if expanded { 14. } else { 8. },
             if expanded { 36. } else { 22. },
             Color::BLACK.alpha(if expanded { 0.38 } else { 0.28 }),
         )
-        .child(inner);
+        .child(
+            transport::liquid_glass_layer(
+                box_w,
+                box_h,
+                morph_r,
+                if expanded {
+                    transport::GlassMode::Regular
+                } else {
+                    transport::GlassMode::Island
+                },
+                morph_motion,
+                theme,
+                None,
+            )
+            .key("update-liquid-glass"),
+        )
+        .child(rim_flow)
+        .child(clipped_inner);
 
     if !expanded {
         island = island
@@ -523,11 +563,11 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
             .press_scale(0.95)
             .press_motion(
                 Curve::tween(0.075, Easing::EASE_OUT),
-                Curve::Spring(Spring::new(0.32, 0.18)),
+                Curve::Spring(music_island::REBOUND),
             )
             .on_press(|s: &mut Player, tx: &mut Tx| {
                 s.updater.expanded = true;
-                s.settings_dropdown = None;
+                s.settings_ui.close_dropdown();
                 s.hover.clear();
                 tx.animated();
             });
@@ -535,17 +575,10 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> Option<(Option<E
         island = island.on_press(|_: &mut Player| {});
     }
 
-    if theme.motion {
-        island = island
-            .frame_motion(Curve::Spring(morph_spring))
-            // Expressive Dynamic Island pop-out right in place (scales cleanly from a tight core
-            // with elastic overshoot, never sliding vertically from top or bottom).
-            .transition(Transition::scale(0.35).combined(Transition::opacity()))
-            .transition_motion(
-                Curve::Spring(Spring::new(0.42, 0.30)),
-                Curve::tween(0.14, Easing::EXIT),
-            );
+    if let Some(curve) = morph_motion {
+        island = island.frame_motion(curve);
     }
+    island = transport::island_entrance(island, 0.82, -6., theme);
 
     let scrim = expanded.then(|| {
         let mut sc = el()

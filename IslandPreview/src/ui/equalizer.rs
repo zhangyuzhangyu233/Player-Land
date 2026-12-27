@@ -965,7 +965,7 @@ pub(super) fn flyout(s: &Player, theme: Theme, dock_w: f32, dock_x: f32, dock_y:
         .px(pad_x)
         .py(pad_y)
         .gap(10.)
-        .radius(18.)
+        .radius(20.)
         .continuous_corners()
         .shadow(12., 32., Color::BLACK.alpha(0.42))
         .on_press(|_: &mut Player| {})
@@ -975,9 +975,11 @@ pub(super) fn flyout(s: &Player, theme: Theme, dock_w: f32, dock_x: f32, dock_y:
                 .w(inner_w)
                 .h((panel_h - pad_y * 2. - 38.).max(120.))
                 .scroll(ScrollSpec::default())
+                .scroll_edge_fade(14.)
                 .child(editor(s, target, inner_w, true, true, 2, false, theme)),
         );
 
+    let panel = transport::liquid_glass_on(panel, 20., transport::GlassMode::Regular, theme, None);
     zoom_popup(panel, 1.045, theme)
 }
 
@@ -1041,25 +1043,34 @@ pub(super) fn settings_card(s: &Player, width: f32, theme: Theme, divider: bool)
     let seg_h = (30. * ls.clamp(0.95, 1.10)).round();
     let g_cell_w = ((seg_w - pad * 2. - 3.) * 0.5).floor();
     let active_x = pad + if scope == EqScope::Audio { 0. } else { g_cell_w + 3. };
+    let ind_h = seg_h - pad * 2.;
     let mut ind = el()
         .key("settings-eq-scope-ind")
         .absolute(active_x, pad)
-        .size(g_cell_w, seg_h - pad * 2.)
-        .radius(6.5)
+        .size(g_cell_w, ind_h)
+        .radius(ind_h * 0.5)
         .continuous_corners()
         .fill(if theme.light {
             Color::srgb(0xffffff)
         } else {
-            white().alpha(0.12)
+            white().alpha(0.14)
         })
-        .shadow(1., 4., Color::BLACK.alpha(if theme.light { 0.07 } else { 0.22 }));
+        .shadow(1.5, 5., Color::BLACK.alpha(if theme.light { 0.08 } else { 0.24 }));
     if theme.motion {
-        ind = ind.frame_motion(Curve::Spring(Spring::new(0.24, 0.04)));
+        ind = ind
+            .lead(Spring::new(0.20, 0.26), Spring::new(0.39, 0.14))
+            .motion_intent(rune::MotionIntent::OVERSHOOT)
+            .motion_blur(
+                rune::MotionBlur::auto()
+                    .with_shutter_angle(140.0)
+                    .with_smooth_shutter(true)
+                    .with_max_radius(10.0),
+            );
     }
     let mut seg = el()
         .key("settings-eq-scope")
         .size(seg_w, seg_h)
-        .radius(9.)
+        .radius(seg_h * 0.5)
         .continuous_corners()
         .fill(fg.alpha(if theme.light { 0.055 } else { 0.08 }))
         .child(ind);
@@ -1080,7 +1091,7 @@ pub(super) fn settings_card(s: &Player, width: f32, theme: Theme, divider: bool)
                 .radius(6.5)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut Player, tx: &mut Tx| {
-                    s.settings_dropdown = None;
+                    s.settings_ui.close_dropdown();
                     s.eq_settings_scope = sc;
                     s.eq_active_band = None;
                     tx.animated();

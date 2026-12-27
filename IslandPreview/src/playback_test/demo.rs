@@ -11,6 +11,223 @@ use std::{
 const FPS: f64 = 30.;
 const END: f64 = 18.;
 const UPDATE_END: f64 = 14.2;
+const VOICE_END: f64 = 12.2;
+
+fn simulated_speech_level(local_t: f64) -> f32 {
+    // Realistic multi-syllable Chinese speech envelope with crisp consonants & micro-pauses.
+    let peaks: [(f64, f64, f64); 11] = [
+        (0.18, 0.08, 0.72),
+        (0.42, 0.09, 0.92),
+        (0.68, 0.07, 0.64),
+        (1.05, 0.09, 0.88),
+        (1.30, 0.10, 0.96),
+        (1.58, 0.08, 0.78),
+        (1.88, 0.09, 0.90),
+        (2.14, 0.07, 0.62),
+        (2.42, 0.10, 0.94),
+        (2.70, 0.08, 0.80),
+        (2.94, 0.07, 0.52),
+    ];
+    let mut env = 0.0_f64;
+    for (center, width, amp) in peaks {
+        let d = (local_t - center) / width;
+        env = env.max(amp * (-d * d).exp());
+    }
+    let flutter = 0.88 + 0.12 * (local_t * 38.0).sin();
+    (env * flutter).clamp(0.0, 1.0) as f32
+}
+
+fn record_voice(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
+    let dirty = s.poll(now, tx);
+    assert!(s.error.is_none() && now < 28., "voice demo failed: {:?}", s.error);
+    tx.wake_after(Duration::from_millis(8));
+    if CAPTURING.get() {
+        return dirty;
+    }
+    let replay = std::env::var_os("KTP_VOICE_TEST_PCM").is_some();
+    let zero = START.get().unwrap_or_else(|| {
+        START.set(Some(now));
+        s.settings.scheme = rune::ColorScheme::Light;
+        s.settings.glass = true;
+        s.settings.motion = true;
+        s.settings.experimental_mode = true;
+        s.settings.voice_input_enabled = true;
+        if !replay {
+            s.voice.install = crate::voice::VoiceInstallState::Installed {
+                version: "0.1.4".into(),
+            };
+        }
+        s.library.clear_recent();
+        if replay {
+            s.library.record_recent("海边清晨.mp4".as_ref(), 0., 156.);
+            s.library.record_recent("海边日落.mp4".as_ref(), 23., 192.);
+            if let Some(file) = std::env::var_os("KTP_VOICE_TEST_MEDIA") {
+                s.library.record_recent(std::path::Path::new(&file), 0., 5.);
+            }
+            tx.set_color_scheme(s.settings.scheme);
+            return now;
+        }
+        s.library.recent.push(crate::library::RecentItem {
+            path: std::path::PathBuf::from(r"D:\Music\林俊杰 - 江南.flac"),
+            time: 42.0,
+            duration: 268.0,
+        });
+        s.library.recent.push(crate::library::RecentItem {
+            path: std::path::PathBuf::from(r"D:\Music\周杰伦 - 晴天.flac"),
+            time: 0.0,
+            duration: 269.0,
+        });
+        tx.set_color_scheme(s.settings.scheme);
+        now
+    });
+    let t = now - zero;
+    if t >= VOICE_END {
+        OUTPUT.replace(None);
+        if let Some(worker) = WRITER.replace(None) {
+            worker.join().unwrap();
+        }
+        tx.close_window();
+        return true;
+    }
+
+    if replay {
+        match STEP.get() {
+            0 if t >= 0.8 => {
+                s.toggle_voice_dictation(crate::voice::VoiceTarget::HomeSearch, tx);
+                STEP.set(1);
+            }
+            1 if !s.voice.is_busy() => {
+                eprintln!("offline query {:?} error {:?}", s.home_search.text, s.voice.last_error);
+                STEP.set(2);
+            }
+            2 if t >= 5.6 => {
+                s.home_search = rune::TextEdit::new("");
+                s.open_settings(crate::SettingsTab::Experimental, tx);
+                STEP.set(3);
+            }
+            3 if t >= 8.6 => {
+                s.voice.config.use_api = true;
+                s.voice.config.endpoint = "https://api.deepseek.com".into();
+                s.settings_ui.sync_voice_inputs(&s.voice.config);
+                tx.instant();
+                STEP.set(10);
+            }
+            _ => {}
+        }
+        return capture_voice_frame(t, dirty, tx);
+    }
+
+    let step = STEP.get();
+    match step {
+        // Part 1: Light Liquid Glass — click voice button, quiet thread -> live speech + streaming -> VAD auto-stop.
+        0 if t >= 0.70 => {
+            s.voice.session = crate::voice::VoiceSessionState::Recording {
+                target: crate::voice::VoiceTarget::HomeSearch,
+            };
+            s.voice.set_preview_level(0.0);
+            tx.animated();
+            STEP.set(1);
+        }
+        1 if t >= 2.05 => {
+            s.home_search = rune::TextEdit::new("江南");
+            s.home_search_idx = 0;
+            tx.animated();
+            STEP.set(2);
+        }
+        2 if t >= 3.30 => {
+            s.home_search = rune::TextEdit::new("液态玻璃");
+            s.home_search_idx = 0;
+            tx.animated();
+            STEP.set(3);
+        }
+        3 if t >= 6.00 => {
+            // 1.8s trailing silence elapsed -> VAD auto-stops into brief Transcribing settle.
+            s.voice.set_preview_level(0.0);
+            s.voice.session = crate::voice::VoiceSessionState::Transcribing {
+                target: crate::voice::VoiceTarget::HomeSearch,
+            };
+            tx.animated();
+            STEP.set(4);
+        }
+        4 if t >= 6.65 => {
+            s.voice.session = crate::voice::VoiceSessionState::Idle;
+            tx.animated();
+            STEP.set(5);
+        }
+        // Part 2: Switch to Dark Liquid Glass to showcase luminous borderless wave & live streaming on dark glass.
+        5 if t >= 7.70 => {
+            s.settings.scheme = rune::ColorScheme::Dark;
+            s.home_search = rune::TextEdit::default();
+            s.home_search_idx = 0;
+            tx.set_color_scheme(s.settings.scheme);
+            tx.animated();
+            STEP.set(6);
+        }
+        6 if t >= 8.20 => {
+            s.voice.session = crate::voice::VoiceSessionState::Recording {
+                target: crate::voice::VoiceTarget::HomeSearch,
+            };
+            s.voice.set_preview_level(0.0);
+            tx.animated();
+            STEP.set(7);
+        }
+        7 if t >= 9.55 => {
+            s.home_search = rune::TextEdit::new("林俊杰");
+            s.home_search_idx = 0;
+            tx.animated();
+            STEP.set(8);
+        }
+        8 if t >= 10.95 => {
+            s.voice.set_preview_level(0.0);
+            s.voice.session = crate::voice::VoiceSessionState::Transcribing {
+                target: crate::voice::VoiceTarget::HomeSearch,
+            };
+            tx.animated();
+            STEP.set(9);
+        }
+        9 if t >= 11.45 => {
+            s.voice.session = crate::voice::VoiceSessionState::Idle;
+            tx.animated();
+            STEP.set(10);
+        }
+        _ => {}
+    }
+
+    // Drive realistic 40Hz speech meter during vocal windows; calm zero in silence windows.
+    if (1..=3).contains(&STEP.get()) {
+        let lvl = if (1.35..4.25).contains(&t) {
+            simulated_speech_level(t - 1.35)
+        } else {
+            0.0
+        };
+        s.voice.set_preview_level(lvl);
+    } else if (7..=8).contains(&STEP.get()) {
+        let lvl = if (8.55..10.45).contains(&t) {
+            simulated_speech_level((t - 8.55) * 1.45)
+        } else {
+            0.0
+        };
+        s.voice.set_preview_level(lvl);
+    }
+
+    capture_voice_frame(t, dirty, tx)
+}
+
+fn capture_voice_frame(t: f64, dirty: bool, tx: &mut Tx) -> bool {
+    if t < NEXT.get() {
+        return dirty;
+    }
+    let index = (t * FPS).floor() as usize;
+    NEXT.set((index + 1) as f64 / FPS);
+    CAPTURING.set(true);
+    tx.capture_frame(move |_: &mut Player, result, _| {
+        CAPTURING.set(false);
+        if let Ok(frame) = result {
+            let _ = OUTPUT.with_borrow(|q| q.as_ref().map(|tx| tx.send((index, frame))));
+        }
+    });
+    true
+}
 
 fn record_update(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
     let dirty = s.poll(now, tx);
@@ -24,7 +241,7 @@ fn record_update(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
         s.settings.scheme = rune::ColorScheme::Light;
         tx.set_color_scheme(s.settings.scheme);
         s.appearance(true, tx);
-        s.settings_tab = crate::SettingsTab::About;
+        s.settings_ui.select_tab(crate::SettingsTab::About);
         now
     });
     let t = now - zero;
@@ -57,6 +274,7 @@ fn record_update(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                     ),
                     asset_name: Some("PlayerLand-Windows-x64.zip".into()),
                     published_at: Some("2026-12-22".into()),
+                    is_prerelease: false,
                     is_patch: false,
                     revision_stamp: None,
                 },
@@ -251,16 +469,32 @@ fn record(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
 }
 
 pub(super) fn run() {
+    let voice_demo = std::env::var_os("KTP_VOICE_DEMO").is_some();
     let update_demo = std::env::var_os("KTP_UPDATE_DEMO").is_some();
     let audio = std::env::var_os("KTP_TEST_SONG").is_some();
-    let duration = if update_demo { UPDATE_END } else { END };
-    let out_path = if update_demo {
-        "IslandPreview/preview/update-demo.mp4"
-    } else if audio {
-        "preview/music.mp4"
+    let duration = if voice_demo {
+        VOICE_END
+    } else if update_demo {
+        UPDATE_END
     } else {
-        "preview/island.mp4"
+        END
     };
+    let out_path = std::env::var("KTP_DEMO_OUT").unwrap_or_else(|_| {
+        if voice_demo {
+            "IslandPreview/preview/voice-demo.mp4".into()
+        } else if update_demo {
+            "IslandPreview/preview/update-demo.mp4".into()
+        } else if audio {
+            "preview/music.mp4".into()
+        } else {
+            "preview/island.mp4".into()
+        }
+    });
+    if let Some(parent) = std::path::Path::new(&out_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let (send, recv) = sync_channel::<(usize, FramePixels)>(5);
     OUTPUT.replace(Some(send));
     let writer = std::thread::spawn(move || {
@@ -294,7 +528,7 @@ pub(super) fn run() {
                 "yuv420p",
                 "-movflags",
                 "+faststart",
-                out_path,
+                &out_path,
             ])
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
@@ -323,8 +557,14 @@ pub(super) fn run() {
     });
     WRITER.replace(Some(writer));
     player_window(
-        AppSpec::new("KTP preview", (992., 558.), || Player::new(None), ui::view),
-        if update_demo { record_update } else { record },
+        AppSpec::new("KTP preview", if std::env::var_os("KTP_VOICE_NARROW").is_some() { (560., 420.) } else { (992., 558.) }, || Player::new(None), ui::view),
+        if voice_demo {
+            record_voice
+        } else if update_demo {
+            record_update
+        } else {
+            record
+        },
     )
     .window_options(
         WindowOptions::default()
@@ -336,7 +576,9 @@ pub(super) fn run() {
     .run();
     assert_eq!(
         STEP.get(),
-        if update_demo {
+        if voice_demo {
+            10
+        } else if update_demo {
             9
         } else if audio {
             3

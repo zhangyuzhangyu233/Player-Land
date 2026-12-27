@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "ktp-island"
-version = "0.1.0"
+version = "0.1.5-rc.1"
 edition = "2024"
 publish = false
 
@@ -13,6 +13,7 @@ publish = false
 playback-test = []
 
 [dependencies]
+ktp-exp-voice = { path = "../experimental/voice-input" }
 ktp-core = { path = "../crates/ktp-core" }
 rune = { path = "../.build/vendor/rune/crates/rune", default-features = false, features = [
     "native-surface", "text-full", "text-edit", "app-drag", "icons", "svg",
@@ -29,4 +30,5 @@ debug = 0
 
 [profile.release]
 opt-level = 2
+lto = "thin"
 strip = "symbols"

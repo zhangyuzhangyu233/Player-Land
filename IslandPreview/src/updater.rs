@@ -3,7 +3,7 @@
 //! - Downloads Windows `.zip` / `.exe` release assets directly in-app with live progress
 //! - Stages, verifies, swaps files via a detached post-exit helper, and restarts automatically.
 
-use crate::eq_store::{JVal, parse_json};
+use crate::eq_store::{JObj, JVal, parse_json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 pub const AUTHOR_GITHUB_URL: &str = "https://github.com/zhangyuzhangyu233";
 pub const REPO_URL: &str = "https://github.com/zhangyuzhangyu233/Player-Land";
 pub const RELEASES_API_PATH: &str = "/repos/zhangyuzhangyu233/Player-Land/releases/latest";
+pub const RELEASES_LIST_API_PATH: &str = "/repos/zhangyuzhangyu233/Player-Land/releases?per_page=10";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/zhangyuzhangyu233/Player-Land/releases";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,6 +36,8 @@ pub struct ReleaseInfo {
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub published_at: Option<String>,
+    /// True when this release is a GitHub pre-release / release candidate (e.g. `v0.1.5-rc1`).
+    pub is_prerelease: bool,
     /// True when the release shares `CURRENT_VERSION` but carries a newer patched asset.
     pub is_patch: bool,
     /// Stable revision identifier (`<tag>@<asset_updated_at>`) used to avoid re-prompting
@@ -177,6 +180,15 @@ impl UpdateService {
         }
     }
 
+    /// Drops any discovered pre-release update when the user leaves experimental mode.
+    pub fn clear_prerelease(&mut self) {
+        if self.available().is_some_and(|r| r.is_prerelease) && !self.download.is_active() {
+            self.expanded = false;
+            self.dismissed_tag = None;
+            self.status = UpdateStatus::Idle;
+        }
+    }
+
     #[cfg(any(test, feature = "playback-test"))]
     pub fn set_preview_release(&mut self, rel: ReleaseInfo, expanded: bool) {
         self.dismissed_tag = None;
@@ -190,7 +202,12 @@ impl UpdateService {
         self.download = state;
     }
 
-    pub fn start_check(&mut self, manual: bool, wake: Option<crate::Waker>) {
+    pub fn start_check(
+        &mut self,
+        manual: bool,
+        include_prerelease: bool,
+        wake: Option<crate::Waker>,
+    ) {
         if self.is_checking() || self.download.is_active() {
             return;
         }
@@ -205,8 +222,9 @@ impl UpdateService {
         let _ = std::thread::Builder::new()
             .name("ktp-update-check".into())
             .spawn(move || {
-                let outcome = fetch_latest_release_json()
-                    .and_then(|body| parse_github_release(&body, CURRENT_VERSION));
+                let outcome = fetch_releases_json(include_prerelease).and_then(|body| {
+                    parse_github_releases(&body, CURRENT_VERSION, include_prerelease)
+                });
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some((manual, outcome));
                 }
@@ -364,15 +382,75 @@ pub fn open_external_url(url: &str) {
     }
 }
 
-/// Parses a `major.minor.patch` SemVer tag (tolerating leading `v`/`V` and `-prerelease` suffixes).
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+/// Standard SemVer with optional pre-release ordering (`alpha < beta < rc < stable`).
+/// Tolerates both `v0.1.5-rc1` and `0.1.5-rc.1` so GitHub tags and Cargo versions match cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    /// `None` = stable release (highest precedence); `Some((kind_rank, num))` = pre-release.
+    pub pre: Option<(u8, u32)>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre, other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(&b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_prerelease_tag(raw: &str) -> (u8, u32) {
+    let lower = raw.trim().to_ascii_lowercase();
+    let kind = if lower.starts_with("alpha") || lower.starts_with("a") {
+        0
+    } else if lower.starts_with("beta") || lower.starts_with("b") {
+        1
+    } else if lower.starts_with("rc") {
+        2
+    } else {
+        1
+    };
+    let digits: String = lower
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let num = digits.parse::<u32>().unwrap_or(0);
+    (kind, num)
+}
+
+/// Parses a SemVer tag (tolerating leading `v`/`V`, `-rc1`, `-rc.1`, `-beta.2`, `+build`).
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
     let s = raw.trim().trim_start_matches(['v', 'V']);
-    let core = s.split(['-', '+']).next()?.trim();
+    let without_build = s.split('+').next()?.trim();
+    let (core, pre_raw) = match without_build.split_once('-') {
+        Some((c, p)) => (c.trim(), Some(p.trim()).filter(|p| !p.is_empty())),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
-    Some((major, minor, patch))
+    let pre = pre_raw.map(parse_prerelease_tag);
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
 }
 
 pub fn is_newer(remote_tag: &str, current_version: &str) -> bool {
@@ -451,33 +529,97 @@ fn is_safe_github_url(url: &str) -> bool {
         && !u.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Parses a GitHub `/releases/latest` JSON payload and returns `Ok(Some(ReleaseInfo))`
-/// when it represents either a newer version OR a newer same-version patch asset.
-pub fn parse_github_release(
+/// Parses a GitHub `/releases/latest` or `/releases?per_page=10` JSON payload.
+pub fn parse_github_releases(
     body: &str,
     current_version: &str,
+    include_prerelease: bool,
 ) -> Result<Option<ReleaseInfo>, String> {
-    parse_github_release_at(
+    parse_github_releases_at(
         body,
         current_version,
+        include_prerelease,
         build_unix_secs(),
         read_installed_patch_stamp().as_deref(),
     )
 }
 
+/// Parses a single GitHub `/releases/latest` JSON payload (stable channel).
+#[cfg(test)]
+pub fn parse_github_release(
+    body: &str,
+    current_version: &str,
+) -> Result<Option<ReleaseInfo>, String> {
+    parse_github_releases(body, current_version, false)
+}
+
+#[cfg(test)]
 pub fn parse_github_release_at(
     body: &str,
     current_version: &str,
     build_unix: i64,
     installed_stamp: Option<&str>,
 ) -> Result<Option<ReleaseInfo>, String> {
-    if body.len() > MAX_RELEASE_BYTES {
+    parse_github_releases_at(body, current_version, false, build_unix, installed_stamp)
+}
+
+pub fn parse_github_releases_at(
+    body: &str,
+    current_version: &str,
+    include_prerelease: bool,
+    build_unix: i64,
+    installed_stamp: Option<&str>,
+) -> Result<Option<ReleaseInfo>, String> {
+    if body.len() > MAX_RELEASE_BYTES * 4 {
         return Err("更新信息体积过大".into());
     }
     let root = parse_json(body).ok_or_else(|| "无法解析 GitHub Release 返回数据".to_owned())?;
+    if let Some(arr) = root.as_array() {
+        let mut best: Option<(SemVer, ReleaseInfo)> = None;
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            if let Ok(Some(info)) = parse_release_object(
+                obj,
+                current_version,
+                include_prerelease,
+                build_unix,
+                installed_stamp,
+            ) && let Some(ver) = parse_semver(&info.tag)
+            {
+                let replace = match &best {
+                    None => true,
+                    Some((best_ver, best_info)) => {
+                        ver > *best_ver || (ver == *best_ver && !info.is_patch && best_info.is_patch)
+                    }
+                };
+                if replace {
+                    best = Some((ver, info));
+                }
+            }
+        }
+        return Ok(best.map(|(_, info)| info));
+    }
     let obj = root
         .as_object()
         .ok_or_else(|| "GitHub Release 数据格式无效".to_owned())?;
+    parse_release_object(
+        obj,
+        current_version,
+        include_prerelease,
+        build_unix,
+        installed_stamp,
+    )
+}
+
+fn parse_release_object(
+    obj: JObj<'_>,
+    current_version: &str,
+    include_prerelease: bool,
+    build_unix: i64,
+    installed_stamp: Option<&str>,
+) -> Result<Option<ReleaseInfo>, String> {
     if obj.get("draft").and_then(JVal::as_bool) == Some(true) {
         return Ok(None);
     }
@@ -487,6 +629,11 @@ pub fn parse_github_release_at(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "未找到发布版本号".to_owned())?;
+    let is_prerelease = obj.get("prerelease").and_then(JVal::as_bool) == Some(true)
+        || parse_semver(tag).is_some_and(|v| v.pre.is_some());
+    if is_prerelease && !include_prerelease {
+        return Ok(None);
+    }
     let newer_ver = is_newer(tag, current_version);
     let same_ver = !newer_ver && is_same_version(tag, current_version);
     if !newer_ver && !same_ver {
@@ -595,6 +742,7 @@ pub fn parse_github_release_at(
         download_url,
         asset_name,
         published_at,
+        is_prerelease,
         is_patch: same_ver,
         revision_stamp,
     }))
@@ -1159,7 +1307,7 @@ fn download_asset_to_file(
 }
 
 #[cfg(windows)]
-fn fetch_latest_release_json() -> Result<String, String> {
+fn fetch_releases_json(include_prerelease: bool) -> Result<String, String> {
     use std::ffi::c_void;
 
     type HInternet = *mut c_void;
@@ -1237,7 +1385,11 @@ fn fetch_latest_release_json() -> Result<String, String> {
     let agent = wide(&format!("PlayerLand/{CURRENT_VERSION} ({AUTHOR_GITHUB_URL})"));
     let host = wide("api.github.com");
     let verb = wide("GET");
-    let object = wide(RELEASES_API_PATH);
+    let object = wide(if include_prerelease {
+        RELEASES_LIST_API_PATH
+    } else {
+        RELEASES_API_PATH
+    });
     let headers = wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
 
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -1325,7 +1477,7 @@ fn fetch_latest_release_json() -> Result<String, String> {
             if WinHttpQueryDataAvailable(request, &mut avail) == 0 || avail == 0 {
                 break;
             }
-            if body.len() + avail as usize > MAX_RELEASE_BYTES {
+            if body.len() + avail as usize > MAX_RELEASE_BYTES * 4 {
                 return Err("更新响应体积过大".into());
             }
             let start = body.len();
@@ -1344,7 +1496,7 @@ fn fetch_latest_release_json() -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn fetch_latest_release_json() -> Result<String, String> {
+fn fetch_releases_json(_include_prerelease: bool) -> Result<String, String> {
     Err("当前平台暂不支持自动检查更新".into())
 }
 
@@ -1354,13 +1506,77 @@ mod tests {
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_prerelease() {
-        assert_eq!(parse_semver("v0.2.0"), Some((0, 2, 0)));
-        assert_eq!(parse_semver("V1.4.12-beta.1"), Some((1, 4, 12)));
+        assert_eq!(
+            parse_semver("v0.2.0"),
+            Some(SemVer { major: 0, minor: 2, patch: 0, pre: None })
+        );
+        assert_eq!(
+            parse_semver("V1.4.12-beta.1"),
+            Some(SemVer { major: 1, minor: 4, patch: 12, pre: Some((1, 1)) })
+        );
+        assert_eq!(parse_semver("v0.1.5-rc1"), parse_semver("0.1.5-rc.1"));
+        assert!(is_newer("v0.1.5-rc1", "0.1.0"));
+        assert!(is_newer("v0.1.5-rc2", "0.1.5-rc.1"));
+        assert!(is_newer("v0.1.5", "0.1.5-rc.1"));
+        assert!(!is_newer("v0.1.5-rc1", "0.1.5"));
         assert!(is_newer("v0.2.0", "0.1.0"));
         assert!(is_newer("1.0.0", "0.9.9"));
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(!is_newer("v0.0.9", "0.1.0"));
         assert!(!is_newer("invalid-tag", "0.1.0"));
+    }
+
+    #[test]
+    fn prerelease_channel_only_surfaces_rc_when_experimental_enabled() {
+        let releases = r###"[
+            {
+                "tag_name": "v0.1.5-rc1",
+                "name": "Player Land v0.1.5-rc1",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-27T08:00:00Z",
+                "html_url": "https://github.com/zhangyuzhangyu233/Player-Land/releases/tag/v0.1.5-rc1",
+                "body": "## 候选版亮点\n- Liquid Glass 更新岛与语音听写",
+                "assets": [
+                    {"name": "PlayerLand-0.1.5-rc1-Windows-x64-Portable.zip", "browser_download_url": "https://github.com/zhangyuzhangyu233/Player-Land/releases/download/v0.1.5-rc1/PlayerLand-0.1.5-rc1-Windows-x64-Portable.zip"}
+                ]
+            },
+            {
+                "tag_name": "v0.1.0",
+                "name": "Player Land v0.1.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-21T17:30:52Z",
+                "html_url": "https://github.com/zhangyuzhangyu233/Player-Land/releases/tag/v0.1.0",
+                "body": "Initial release",
+                "assets": []
+            }
+        ]"###;
+
+        // Stable channel (experimental_mode = false) must NOT pick v0.1.5-rc1.
+        assert!(
+            parse_github_releases_at(releases, "0.1.0", false, 0, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Experimental RC channel (experimental_mode = true) picks v0.1.5-rc1 cleanly for 0.1.0!
+        let rc = parse_github_releases_at(releases, "0.1.0", true, 0, None)
+            .unwrap()
+            .expect("RC channel should offer v0.1.5-rc1 to v0.1.0");
+        assert!(rc.is_prerelease);
+        assert_eq!(rc.tag, "v0.1.5-rc1");
+        assert_eq!(
+            rc.asset_name.as_deref(),
+            Some("PlayerLand-0.1.5-rc1-Windows-x64-Portable.zip")
+        );
+
+        // Already running 0.1.5-rc.1 must NOT re-prompt for v0.1.5-rc1.
+        assert!(
+            parse_github_releases_at(releases, "0.1.5-rc.1", true, 0, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

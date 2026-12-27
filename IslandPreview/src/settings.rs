@@ -277,6 +277,168 @@ impl EqualizerSettings {
     }
 }
 
+/// User-tunable optical parameters for Player Land's Apple Liquid Glass renderer.
+/// Stored as integer percentages where `100` is the exact calibrated Apple v2 default
+/// (mathematically 1.0x identity across all uniforms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiquidGlassTuning {
+    /// Backdrop frost / mipmap blur scale (`0..=200`, default `100`).
+    pub blur: u8,
+    /// Curved bevel Snell refraction pull scale (`0..=200`, default `100`).
+    pub refraction: u8,
+    /// Bevel chromatic RGB dispersion scale (`0..=200`, default `100`).
+    pub dispersion: u8,
+    /// Specular rim highlight & Fresnel sheen scale (`0..=200`, default `100`).
+    pub rim: u8,
+    /// Adaptive glass tint density (`30..=160`, default `100`).
+    pub tint: u8,
+    /// Music-rhythm Siri iridescent flow intensity (`0..=200`, default `100`).
+    pub flow: u8,
+}
+
+impl Default for LiquidGlassTuning {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+impl LiquidGlassTuning {
+    pub const STANDARD: Self = Self {
+        blur: 100,
+        refraction: 100,
+        dispersion: 100,
+        rim: 100,
+        tint: 100,
+        flow: 100,
+    };
+
+    pub const CLEAR: Self = Self {
+        blur: 65,
+        refraction: 130,
+        dispersion: 120,
+        rim: 115,
+        tint: 65,
+        flow: 115,
+    };
+
+    pub const DEEP: Self = Self {
+        blur: 145,
+        refraction: 90,
+        dispersion: 85,
+        rim: 90,
+        tint: 135,
+        flow: 105,
+    };
+
+    pub fn is_default(self) -> bool {
+        self == Self::STANDARD
+    }
+}
+
+/// Lyric transition style for the floating Desktop Music Island.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LyricMotion {
+    /// Classic Apple Music whole-line vertical roll.
+    #[default]
+    LineRoll,
+    /// Per-character odometer/reel wave roll ("逐字轮转").
+    GlyphReel,
+}
+
+impl LyricMotion {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LineRoll => "整行翻涌",
+            Self::GlyphReel => "逐字轮转",
+        }
+    }
+}
+
+/// Per-icon pinning preferences for the Home search bar's right-hand quick actions.
+/// Applies to the Home screen only (in-player search stays a pure Spotlight bar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomePinnedActions {
+    pub recent: bool,
+    pub playlist: bool,
+    pub new_playlist: bool,
+    pub open_file: bool,
+}
+
+impl Default for HomePinnedActions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl HomePinnedActions {
+    pub const DEFAULT: Self = Self {
+        recent: true,
+        playlist: true,
+        new_playlist: false,
+        open_file: false,
+    };
+
+    pub const ALL: Self = Self {
+        recent: true,
+        playlist: true,
+        new_playlist: true,
+        open_file: true,
+    };
+
+    pub const NONE: Self = Self {
+        recent: false,
+        playlist: false,
+        new_playlist: false,
+        open_file: false,
+    };
+
+    pub fn count(self) -> usize {
+        usize::from(self.recent)
+            + usize::from(self.playlist)
+            + usize::from(self.new_playlist)
+            + usize::from(self.open_file)
+    }
+
+    fn format_ini(self) -> String {
+        let mut parts = Vec::with_capacity(4);
+        if self.recent {
+            parts.push("recent");
+        }
+        if self.playlist {
+            parts.push("playlist");
+        }
+        if self.new_playlist {
+            parts.push("new");
+        }
+        if self.open_file {
+            parts.push("open");
+        }
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(",")
+        }
+    }
+
+    fn parse_ini(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "none" {
+            return Some(Self::NONE);
+        }
+        let mut out = Self::NONE;
+        for token in trimmed.split(',') {
+            match token.trim() {
+                "recent" => out.recent = true,
+                "playlist" => out.playlist = true,
+                "new" | "new_playlist" => out.new_playlist = true,
+                "open" | "open_file" => out.open_file = true,
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub scheme: ColorScheme,
@@ -284,6 +446,8 @@ pub struct Settings {
     pub custom: u32,
     pub text_scale: TextScale,
     pub glass: bool,
+    pub glass_tuning: LiquidGlassTuning,
+    pub home_pinned_actions: HomePinnedActions,
     pub motion: bool,
     pub delay_ms: u32,
     pub volume_compact: bool,
@@ -291,15 +455,55 @@ pub struct Settings {
     pub start_expanded: bool,
     pub quiet_keys: bool,
     pub minimize_to_mini: bool,
+    pub lyric_motion: LyricMotion,
     pub jump_secs: u32,
     pub volume_step: u32,
     pub wheel_volume: bool,
     pub remember_position: bool,
     pub online_lyrics: bool,
+    pub background_playback: bool,
+    pub experimental_mode: bool,
+    pub voice_input_enabled: bool,
     pub play_order: PlayOrder,
     pub eq_scope_mode: EqScopeMode,
     pub audio_eq: EqualizerSettings,
     pub video_eq: EqualizerSettings,
+    pub window_width: u32,
+    pub window_height: u32,
+}
+
+impl Settings {
+    pub const DEFAULT_WINDOW_WIDTH: u32 = 992;
+    pub const DEFAULT_WINDOW_HEIGHT: u32 = 558;
+    pub const MIN_WINDOW_WIDTH: u32 = 400;
+    pub const MIN_WINDOW_HEIGHT: u32 = 280;
+    pub const MAX_WINDOW_WIDTH: u32 = 7680;
+    pub const MAX_WINDOW_HEIGHT: u32 = 4320;
+
+    pub fn startup_window_size(self) -> (f32, f32) {
+        (
+            self.window_width
+                .clamp(Self::MIN_WINDOW_WIDTH, Self::MAX_WINDOW_WIDTH) as f32,
+            self.window_height
+                .clamp(Self::MIN_WINDOW_HEIGHT, Self::MAX_WINDOW_HEIGHT) as f32,
+        )
+    }
+
+    pub fn is_default_preferences(self) -> bool {
+        Self {
+            window_width: Self::DEFAULT_WINDOW_WIDTH,
+            window_height: Self::DEFAULT_WINDOW_HEIGHT,
+            ..self
+        } == Self::default()
+    }
+
+    pub fn reset_preferences(self) -> Self {
+        Self {
+            window_width: self.window_width,
+            window_height: self.window_height,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Settings {
@@ -310,6 +514,8 @@ impl Default for Settings {
             custom: 0x8b9cff,
             text_scale: TextScale::Standard,
             glass: true,
+            glass_tuning: LiquidGlassTuning::default(),
+            home_pinned_actions: HomePinnedActions::default(),
             motion: true,
             delay_ms: 2400,
             volume_compact: true,
@@ -317,15 +523,21 @@ impl Default for Settings {
             start_expanded: false,
             quiet_keys: true,
             minimize_to_mini: false,
+            lyric_motion: LyricMotion::default(),
             jump_secs: 10,
             volume_step: 5,
             wheel_volume: true,
             remember_position: true,
             online_lyrics: true,
+            background_playback: true,
+            experimental_mode: false,
+            voice_input_enabled: false,
             play_order: PlayOrder::Sequential,
             eq_scope_mode: EqScopeMode::Global,
             audio_eq: EqualizerSettings::default(),
             video_eq: EqualizerSettings::default(),
+            window_width: Self::DEFAULT_WINDOW_WIDTH,
+            window_height: Self::DEFAULT_WINDOW_HEIGHT,
         }
     }
 }
@@ -407,6 +619,60 @@ impl Settings {
                     }
                 }
                 "glass" => settings.glass = v.parse().map_err(|_| invalid())?,
+                "glass_blur" => {
+                    let n: u8 = v.parse().map_err(|_| invalid())?;
+                    if n > 200 {
+                        return Err(invalid());
+                    }
+                    settings.glass_tuning.blur = n;
+                }
+                "glass_refraction" => {
+                    let n: u8 = v.parse().map_err(|_| invalid())?;
+                    if n > 200 {
+                        return Err(invalid());
+                    }
+                    settings.glass_tuning.refraction = n;
+                }
+                "glass_dispersion" => {
+                    let n: u8 = v.parse().map_err(|_| invalid())?;
+                    if n > 200 {
+                        return Err(invalid());
+                    }
+                    settings.glass_tuning.dispersion = n;
+                }
+                "glass_rim" => {
+                    let n: u8 = v.parse().map_err(|_| invalid())?;
+                    if n > 200 {
+                        return Err(invalid());
+                    }
+                    settings.glass_tuning.rim = n;
+                }
+                "glass_tint" => {
+                    let n: u8 = v.parse().map_err(|_| invalid())?;
+                    if !(30..=160).contains(&n) {
+                        return Err(invalid());
+                    }
+                    settings.glass_tuning.tint = n;
+                }
+                "glass_flow" => {
+                    let n: u8 = v.parse().map_err(|_| invalid())?;
+                    if n > 200 {
+                        return Err(invalid());
+                    }
+                    settings.glass_tuning.flow = n;
+                }
+                "home_pinned_actions" => {
+                    settings.home_pinned_actions =
+                        HomePinnedActions::parse_ini(v).ok_or_else(invalid)?
+                }
+                "pin_search_actions" => {
+                    let all: bool = v.parse().map_err(|_| invalid())?;
+                    settings.home_pinned_actions = if all {
+                        HomePinnedActions::ALL
+                    } else {
+                        HomePinnedActions::NONE
+                    };
+                }
                 "motion" => settings.motion = v.parse().map_err(|_| invalid())?,
                 "idle" => {
                     settings.delay_ms = v
@@ -421,6 +687,13 @@ impl Settings {
                 "quiet_keys" => settings.quiet_keys = v.parse().map_err(|_| invalid())?,
                 "minimize_to_mini" => {
                     settings.minimize_to_mini = v.parse().map_err(|_| invalid())?
+                }
+                "lyric_motion" => {
+                    settings.lyric_motion = match v {
+                        "LineRoll" => LyricMotion::LineRoll,
+                        "GlyphReel" => LyricMotion::GlyphReel,
+                        _ => return Err(invalid()),
+                    };
                 }
                 "jump_secs" => {
                     settings.jump_secs = v
@@ -441,6 +714,15 @@ impl Settings {
                     settings.remember_position = v.parse().map_err(|_| invalid())?
                 }
                 "online_lyrics" => settings.online_lyrics = v.parse().map_err(|_| invalid())?,
+                "background_playback" => {
+                    settings.background_playback = v.parse().map_err(|_| invalid())?
+                }
+                "experimental_mode" => {
+                    settings.experimental_mode = v.parse().map_err(|_| invalid())?
+                }
+                "voice_input" => {
+                    settings.voice_input_enabled = v.parse().map_err(|_| invalid())?
+                }
                 "play_order" => {
                     settings.play_order = match v {
                         "Sequential" => PlayOrder::Sequential,
@@ -476,6 +758,20 @@ impl Settings {
                 "video_eq_bands" => {
                     settings.video_eq.bands = EqualizerSettings::parse_bands(v).ok_or_else(invalid)?
                 }
+                "window_w" => {
+                    settings.window_width = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (Self::MIN_WINDOW_WIDTH..=Self::MAX_WINDOW_WIDTH).contains(n))
+                        .ok_or_else(invalid)?
+                }
+                "window_h" => {
+                    settings.window_height = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (Self::MIN_WINDOW_HEIGHT..=Self::MAX_WINDOW_HEIGHT).contains(n))
+                        .ok_or_else(invalid)?
+                }
                 _ => return Err(invalid()),
             }
         }
@@ -495,12 +791,19 @@ impl Settings {
             fs::create_dir_all(parent)?;
         }
         let data = format!(
-            "theme={:?}\naccent={:?}\nrgb={:06x}\ntext_scale={:?}\nglass={}\nmotion={}\nidle={}\nvolume_compact={}\nvolume_percent={}\nstart_expanded={}\nquiet_keys={}\nminimize_to_mini={}\njump_secs={}\nvolume_step={}\nwheel_volume={}\nremember_position={}\nonline_lyrics={}\nplay_order={:?}\neq_scope_mode={:?}\naudio_eq_enabled={}\naudio_eq_preset={:?}\naudio_eq_bands={}\nvideo_eq_enabled={}\nvideo_eq_preset={:?}\nvideo_eq_bands={}\n",
+            "theme={:?}\naccent={:?}\nrgb={:06x}\ntext_scale={:?}\nglass={}\nglass_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_rim={}\nglass_tint={}\nglass_flow={}\nhome_pinned_actions={}\nmotion={}\nidle={}\nvolume_compact={}\nvolume_percent={}\nstart_expanded={}\nquiet_keys={}\nminimize_to_mini={}\nlyric_motion={:?}\njump_secs={}\nvolume_step={}\nwheel_volume={}\nremember_position={}\nonline_lyrics={}\nbackground_playback={}\nexperimental_mode={}\nvoice_input={}\nplay_order={:?}\neq_scope_mode={:?}\naudio_eq_enabled={}\naudio_eq_preset={:?}\naudio_eq_bands={}\nvideo_eq_enabled={}\nvideo_eq_preset={:?}\nvideo_eq_bands={}\nwindow_w={}\nwindow_h={}\n",
             self.scheme,
             self.accent,
             self.custom,
             self.text_scale,
             self.glass,
+            self.glass_tuning.blur,
+            self.glass_tuning.refraction,
+            self.glass_tuning.dispersion,
+            self.glass_tuning.rim,
+            self.glass_tuning.tint,
+            self.glass_tuning.flow,
+            self.home_pinned_actions.format_ini(),
             self.motion,
             self.delay_ms,
             self.volume_compact,
@@ -508,11 +811,15 @@ impl Settings {
             self.start_expanded,
             self.quiet_keys,
             self.minimize_to_mini,
+            self.lyric_motion,
             self.jump_secs,
             self.volume_step,
             self.wheel_volume,
             self.remember_position,
             self.online_lyrics,
+            self.background_playback,
+            self.experimental_mode,
+            self.voice_input_enabled,
             self.play_order,
             self.eq_scope_mode,
             self.audio_eq.enabled,
@@ -520,7 +827,9 @@ impl Settings {
             self.audio_eq.format_bands(),
             self.video_eq.enabled,
             self.video_eq.preset,
-            self.video_eq.format_bands()
+            self.video_eq.format_bands(),
+            self.window_width,
+            self.window_height
         );
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&temp, data)?;
@@ -540,6 +849,20 @@ mod tests {
             custom: 0x053fc1,
             text_scale: TextScale::Comfortable,
             glass: false,
+            glass_tuning: LiquidGlassTuning {
+                blur: 80,
+                refraction: 135,
+                dispersion: 120,
+                rim: 110,
+                tint: 75,
+                flow: 140,
+            },
+            home_pinned_actions: HomePinnedActions {
+                recent: false,
+                playlist: true,
+                new_playlist: true,
+                open_file: true,
+            },
             motion: false,
             delay_ms: 4000,
             volume_compact: false,
@@ -547,11 +870,15 @@ mod tests {
             start_expanded: true,
             quiet_keys: false,
             minimize_to_mini: true,
+            lyric_motion: LyricMotion::GlyphReel,
             jump_secs: 15,
             volume_step: 10,
             wheel_volume: false,
             remember_position: false,
             online_lyrics: false,
+            background_playback: false,
+            experimental_mode: true,
+            voice_input_enabled: true,
             play_order: PlayOrder::Shuffle,
             eq_scope_mode: EqScopeMode::Playlist,
             audio_eq: EqualizerSettings {
@@ -564,6 +891,8 @@ mod tests {
                 preset: EqPreset::Custom,
                 bands: [-4, -2, 0, 4, 7, 8, 5, 2, 0, -2],
             },
+            window_width: 1280,
+            window_height: 760,
         };
         Settings::default().write(&path).unwrap();
         prefs.write(&path).unwrap();

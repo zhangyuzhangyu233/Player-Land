@@ -60,6 +60,10 @@ impl Covers {
         self.entries.iter().find(|(k, _, _)| k == key)?.2
     }
 
+    pub fn has_checked(&self, key: &CoverKey) -> bool {
+        self.entries.iter().any(|(k, _, _)| k == key)
+    }
+
     pub fn pending(&self, key: &CoverKey) -> bool {
         self.loading.as_ref().is_some_and(|(k, _)| k == key) || self.queue.contains(key)
     }

@@ -1,6 +1,8 @@
 //! Theme extraction operates on the display-referred BGRA sample, never on
 //! HDR signal values or on a composited screenshot of the controls.
 use rune::Color;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn mint() -> Color {
     Color::srgb(0x67ecd6)
@@ -16,6 +18,61 @@ pub struct Palette {
 impl Default for Palette {
     fn default() -> Self {
         Self::flat(mint())
+    }
+}
+
+/// Returns the OKLab hue angle in degrees `[0, 360)` for chromatic colors, or `None` for neutrals.
+pub fn hue_degrees(c: Color) -> Option<f32> {
+    let [_, a, b, _] = c.to_oklab();
+    if a.hypot(b) < 0.028 {
+        return None;
+    }
+    Some(b.atan2(a).to_degrees().rem_euclid(360.))
+}
+
+/// Generates a fresh, harmonious jewel-tone OKLab palette for audio tracks that have no
+/// embedded album artwork. Guarantees at least 55° hue separation from `avoid_hue_deg` so
+/// coverless tracks never feel stuck on the previous track's color.
+pub fn random_music_palette(avoid_hue_deg: Option<f32>) -> Palette {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mix = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let s1 = mix(nanos ^ seq.wrapping_mul(0x517c_c1b7_2722_0a95));
+    let s2 = mix(s1 ^ 0x6c62_272e_07bb_0142);
+    let s3 = mix(s2 ^ 0xa076_1d64_78bd_642f);
+
+    let u01 = |v: u64| -> f32 { ((v >> 40) as f32) / ((1u32 << 24) as f32) };
+    let mut hue_deg = u01(s1) * 360.0;
+    if let Some(prev) = avoid_hue_deg {
+        let diff = (hue_deg - prev + 540.0).rem_euclid(360.0) - 180.0;
+        if diff.abs() < 55.0 {
+            let push = 55.0 + u01(s2) * 185.0;
+            hue_deg = (prev + if (s1 & 1) == 0 { push } else { -push }).rem_euclid(360.0);
+        }
+    }
+
+    let rad = hue_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let accent_l = 0.78 + u01(s2) * 0.035;
+    let accent_c = 0.145 + u01(s3) * 0.042;
+    let accent = Color::from_oklab_mapped([accent_l, accent_c * cos, accent_c * sin, 1.0]);
+    let wash_l = 0.72 + u01(s3) * 0.05;
+    let wash_c = (accent_c + 0.012).min(0.195);
+    let wash = Color::from_oklab_mapped([wash_l, wash_c * cos, wash_c * sin, 1.0]);
+    let shift = 28.0 + u01(mix(s3)) * 16.0;
+    let secondary = shift_hue(accent, if (s2 & 1) == 0 { shift } else { -shift });
+    Palette {
+        accent,
+        wash,
+        secondary,
     }
 }
 
@@ -333,5 +390,25 @@ mod tests {
         // Near-neutral silver stays neutral under shift_hue (no artificial color cast).
         let neutral = Color::srgb(0xdbe4ef);
         assert_eq!(shift_hue(neutral, -28.), neutral);
+    }
+
+    #[test]
+    fn random_music_palette_avoids_previous_hue_and_stays_vivid() {
+        let prev_hue = 30.0_f32;
+        for _ in 0..24 {
+            let p = random_music_palette(Some(prev_hue));
+            let h = hue_degrees(p.accent).expect("random music palette must be chromatic");
+            let diff = ((h - prev_hue + 540.0).rem_euclid(360.0) - 180.0).abs();
+            assert!(
+                diff >= 50.0,
+                "random palette hue {h:.1}° must stay clear of previous hue {prev_hue:.1}° (diff={diff:.1}°)"
+            );
+            let [l, a, b, _] = p.accent.to_oklab();
+            assert!(
+                l >= 0.70 && a.hypot(b) >= 0.095,
+                "expected vivid accent: L={l}, C={}",
+                a.hypot(b)
+            );
+        }
     }
 }

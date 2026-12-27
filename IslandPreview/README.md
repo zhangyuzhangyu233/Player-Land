@@ -4,7 +4,11 @@
 
 双击 [KTP-Island.exe](KTP-Island/KTP-Island.exe) 试用。详见[使用说明](KTP-Island/README.md)、[首页](preview/home.png)、[媒体列表](preview/library.png)、[文件夹菜单](preview/folders.png)、[实际播放录屏](preview/island.mp4)、[播放顺序切换](preview/play-order.mp4)、[进度胶囊](preview/paused.png)、[窄窗口](preview/small-capsule.png)、[展开状态](preview/expanded.png)、[视频信息](preview/file-info.png)、[返回最近播放](preview/returned.png)和[外观设置](preview/appearance.png)。
 
+把媒体文件或文件夹拖到音乐岛，松开左侧的「立即播放」会从首项开始播放，松开右侧的「加入队列」会追加到队尾并跳过重复项。拖出音乐岛可取消操作。单独拖入一个 `.lrc` 文件会为当前歌曲载入歌词。
+
 ## 构建
+
+Windows 构建脚本会通过 Git 检查并按需应用 [Rune 浮层拖放补丁](patches/rune-overlay-drop.patch)，让桌面音乐岛的独立窗口也能收到系统文件拖放事件。
 
 在本项目已经配置好 Rust GNU、Rune 和 mpv 的 Windows x64 工作区里，从此目录运行 `./build.ps1 -Test -Package`。脚本使用上一级的 `.build` 编译缓存与工具链、`crates/ktp-core` 播放内核及 `assets` 图标，界面字体直接跟随系统默认界面字体；产物位于此目录下的 `KTP-Island` 和 `KTP-Island-Windows-x64.zip`。预览版使用独立 Cargo 工作区、可执行文件名和设置文件。
 

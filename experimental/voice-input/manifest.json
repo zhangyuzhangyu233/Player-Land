@@ -1,0 +1,8 @@
+{
+  "id": "voice-input",
+  "name": "语音听写",
+  "version": "0.1.4",
+  "protocol": 1,
+  "binary": "ktp-exp-voice.exe",
+  "api_formats": ["windows-offline", "deepseek-asr", "openai-chat-audio", "gemini-generate-content", "openai-audio-transcriptions"]
+}

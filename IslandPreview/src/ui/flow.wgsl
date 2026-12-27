@@ -15,7 +15,8 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let air = u_rune.params[2].z;
     let energy = u_rune.params[2].w;
     let t = u_rune.params[3].x;
-    let island = u_rune.params[3].y > 0.5;
+    let light_home = u_rune.params[3].y > 0.5;
+    let pulse = u_rune.params[3].z;
     let drift = sin(t);
     let shift = cos(t);
     let low = mix(accent, secondary, 0.15);
@@ -27,13 +28,14 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let left = haze(p, 0.12 + 0.10 * drift, 1.15 - 0.12 * bass, 0.29 + 0.09 * bass, 0.28 + 0.17 * bass);
     let centre = haze(p, 0.47 - 0.16 * shift, 1.18 - 0.13 * mid, 0.30, 0.28 + 0.16 * mid);
     let right = haze(p, 0.88 - 0.10 * drift, 1.09 - 0.12 * air, 0.32, 0.26 + 0.22 * air);
-    if island {
+    if light_home {
         let l = left * (0.23 + 0.58 * bass);
         let m = centre * (0.12 + 0.46 * mid);
         let r = right * (0.22 + 0.62 * air);
         let shine = haze(p, 0.12 - 0.1 * drift, -0.12, 0.32, 0.27) * (0.08 + 0.06 * energy);
         let color = (low * l + body * m + high * r + accent * shine) / max(0.001, l + m + r + shine);
-        return rune_from_srgb(vec4<f32>(color, min(0.62, l + m + r + shine)));
+        let opacity = min(0.62, (l + m + r) * (1.0 + 0.20 * pulse) + shine);
+        return rune_from_srgb(vec4<f32>(color, opacity));
     }
     // Leave the upper stage and lyric column quiet. Let the album cast a soft
     // tint on the left while the lower margin carries the beat.
@@ -44,6 +46,6 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
              + body * centre * (0.17 + 0.32 * mid)
              + high * right * (0.24 + 0.45 * air);
     let fade = smoothstep(0.34,0.85,p.y);
-    let color = base + high * veil * 0.10 + glow * fade;
+    let color = base + high * veil * 0.10 + glow * fade * (1.0 + 0.36 * pulse);
     return rune_from_srgb(vec4<f32>(color, 1.0));
 }

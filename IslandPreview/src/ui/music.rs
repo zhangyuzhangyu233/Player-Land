@@ -418,7 +418,7 @@ fn lyrics(s: &Player, song: &Lyrics, width: f32, height: f32, centered: bool, th
         .size(width, height)
         .clip_fade(0., fade, 0., fade)
         .on_wheel(move |s: &mut Player, e, tx| {
-            if s.preferences || s.playlist_picker || s.panel.is_some() || e.dy.abs() <= e.dx.abs() {
+            if s.settings_ui.is_open() || s.playlist_picker || s.panel.is_some() || e.dy.abs() <= e.dx.abs() {
                 return false;
             }
             let delta = if e.precise {
@@ -535,14 +535,19 @@ pub(super) fn view(s: &Player, w: f32, h: f32, theme: Theme) -> El {
     // The resting capsule stays permanently mounted during audio playback, so the stage
     // always clears either the expanded dock or the permanent bottom capsule.
     let bottom = if s.controls.visible() && s.island.expanded {
-        dock_top(w, h) - FILE_RISE - 6.
+        let top_pad = if s.sidebar_open() { 8. } else { FILE_RISE + 6. };
+        dock_top(w, h) - top_pad
     } else {
         transport::mini_top(w, h) - 10.
     };
     let height = (bottom - top).max(82.);
-    let width = (w * 0.855).min(1440.);
-    let x = (w - width) * 0.5;
-    let stacked = w < 670. || height < 202.;
+    // Option A: smoothly shift the Music Stage rightward when the left playlist sidebar opens,
+    // keeping vinyl & lyrics centered in the remaining space (while 4K video stays untouched).
+    let left_inset = sidebar::music_stage_inset(s, w);
+    let avail_w = (w - left_inset).max(260.);
+    let width = (avail_w * 0.855).min(1440.);
+    let x = left_inset + (avail_w - width) * 0.5;
+    let stacked = avail_w < 670. || height < 202.;
     let page = el()
         .key("music-page")
         .size(w, h)

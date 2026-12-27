@@ -1,0 +1,79 @@
+--- a/crates/rune-host/src/platform/win32/overlay_window.rs
++++ b/crates/rune-host/src/platform/win32/overlay_window.rs
+@@ -140,6 +140,9 @@ impl Win32OverlayHook for OverlayHook {
+ 
+ /// Per-window input owner; the shared low-level hook observes but never consumes events.
+ #[doc(hidden)] pub struct OverlayWindow {
++    // Registered on the UI thread once the overlay mounts its first drop target.
++    // Dropping this owner revokes OLE before the backing HWND is released.
++    pub(crate) drop_target: std::cell::OnceCell<Option<super::drop_target::DropTarget>>,
+     watch: Option<crate::platform::win32::pointer::MouseWatch>,
+     wake: Option<crate::Waker>,
+     #[doc(hidden)] pub input: Rc<Input>,
+@@ -173,7 +176,10 @@ impl OverlayWindow {
+         dark_mode::ensure_theme_refresh_hook();
+         press_point::install_hwnd(hwnd);
+         touch_input::install_hwnd(hwnd);
+-        Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu })
++        Ok(Self {
++            input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu,
++            drop_target: Default::default(),
++        })
+     }
+     pub fn capture_exclusion(&self) -> OverlaySupport { self.exclusion }
+     pub fn set_capture_exclusion(&mut self, exclude: bool) -> OverlaySupport {
+--- a/crates/rune-host/src/overlay/input/native.rs
++++ b/crates/rune-host/src/overlay/input/native.rs
+@@ -154,8 +154,7 @@ impl OverlayCore {
+         self.apply_cursor(rt);
+     }
+ 
+-    /// Dispatches file-drop steps gathered from winit `HoveredFile` / `DroppedFile` events on a
+-    /// window-backed overlay, sampling the system pointer while a drag hovers over it.
++    /// Native events carry the drop point. Only winit's fallback needs pointer sampling.
+     #[doc(hidden)] pub fn flush_files(&mut self, app: &mut dyn OverlayApp) {
+         let Some(window) = self.live_window().cloned() else {
+             self.files = Default::default();
+@@ -164,6 +163,12 @@ impl OverlayCore {
+         let rt = app.rt_mut();
+         let zoom = rt.zoom();
+         let steps = std::mem::take(&mut self.files.steps);
++        #[cfg(target_os = "windows")]
++        let steps = {
++            let mut native = crate::platform::win32::drop_target::take(&window);
++            native.extend(steps);
++            native
++        };
+         let mut queued = self.files.dispatch_steps(
+             rt,
+             steps,
+@@ -434,8 +439,18 @@ impl OverlayCore {
+         if self.options.input.resolved(self.interactive) != OverlayInput::None { self.left_button(app, pressed, point); }
+     }
+ 
+-    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
++    /// Keep the native operation and cursor in sync with the runtime's hit target.
+     #[doc(hidden)] pub fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
++        #[cfg(target_os = "windows")]
++        if let (Some(native), Some(window)) = (&self.native, self.live_window()) {
++            use crate::platform::win32::drop_target;
++            if native.drop_target.get().is_none() && rt.has_drop_targets() {
++                native.drop_target.get_or_init(|| drop_target::install(window));
++            }
++            if let Some(Some(_)) = native.drop_target.get() {
++                drop_target::set_feedback(window, rt.drop_feedback());
++            }
++        }
+         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+         {
+             self.sync_layer_drop_interest(rt);
+--- a/crates/rune-host/src/overlay/cpu/win32.rs
++++ b/crates/rune-host/src/overlay/cpu/win32.rs
+@@ -399,6 +399,7 @@ impl OverlayCore {
+     }
+ 
+     fn sync_cpu_after_step(&mut self, app: &mut dyn OverlayApp) {
++        self.sync_drop_feedback(app.rt_mut());
+         if let Some(backdrop) = app.rt_mut().host.window_backdrop_request.take() {
+             self.window_backdrop = backdrop;
+             self.sync_window_backdrop(app.rt_mut(), false);

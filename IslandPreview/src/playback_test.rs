@@ -190,35 +190,92 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     // Optional rhythmic fixture: sample an uninterrupted real stream, including
-    // the transparent desktop window. Do not simulate transport timestamps.
-    if (250..=259).contains(&i) {
-        match i {
+    // the transparent desktop window and mid-transition morph frames.
+    if (250..=266).contains(&i) {
+        let wait = match i {
             250 => {
                 assert!(s.media.music.energy > 0.01);
                 assert!(s.media.music.bands[1] != s.media.music.bands[8]);
                 snapshot(tx, "flow-expanded");
+                0.35
             }
-            251 => s.hide(tx),
-            252 => snapshot(tx, "flow-stage"),
-            253 => s.enter_mini(tx),
-            254 => snapshot(tx, "flow-mini"),
+            251 => {
+                s.show(Panel::Info);
+                tx.animated();
+                0.45
+            }
+            252 => {
+                snapshot(tx, "flow-audio-info");
+                0.20
+            }
+            253 => {
+                s.panel = None;
+                s.hide(tx);
+                0.50
+            }
+            254 => {
+                snapshot(tx, "flow-stage");
+                0.25
+            }
             255 => {
+                s.enter_mini(tx);
+                0.50
+            }
+            256 => {
+                snapshot(tx, "flow-mini");
+                0.15
+            }
+            257 => {
                 s.island.audio_island_hovered = true;
                 s.island.audio_island_hover_w = 0.;
                 tx.animated();
+                0.055
             }
-            256 => snapshot(tx, "flow-card"),
-            257 => s.send(Command::TogglePause),
             258 => {
+                snapshot(tx, "flow-exp-55ms");
+                0.065
+            }
+            259 => {
+                snapshot(tx, "flow-exp-120ms");
+                0.45
+            }
+            260 => {
+                snapshot(tx, "flow-card");
+                0.15
+            }
+            261 => {
+                s.island.audio_island_hovered = false;
+                tx.animated();
+                0.055
+            }
+            262 => {
+                snapshot(tx, "flow-col-55ms");
+                0.065
+            }
+            263 => {
+                snapshot(tx, "flow-col-120ms");
+                0.45
+            }
+            264 => {
+                s.island.audio_island_hovered = true;
+                tx.animated();
+                s.send(Command::TogglePause);
+                1.3
+            }
+            265 => {
                 assert!(!s.media.playing());
                 assert_eq!(s.media.music, ktp_core::MusicLevels::default());
                 snapshot(tx, "flow-paused");
+                0.20
             }
-            259 => tx.close_window(),
+            266 => {
+                tx.close_window();
+                0.20
+            }
             _ => unreachable!(),
-        }
-        STEP.set(i+1);
-        NEXT.set(now + if i == 257 { 1.3 } else { 0.55 });
+        };
+        STEP.set(i + 1);
+        NEXT.set(now + wait);
         return true;
     }
     if (220..=241).contains(&i) {
@@ -233,8 +290,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 s.settings.scheme = rune::ColorScheme::Light;
                 tx.set_color_scheme(s.settings.scheme);
                 s.appearance(true, tx);
-                s.settings_tab = crate::SettingsTab::Playback;
-                s.settings_dropdown = None;
+                s.settings_ui.select_tab(crate::SettingsTab::Playback);
                 tx.resize_window_instant((992., 558.));
             }
             222 => {
@@ -242,7 +298,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 snapshot(tx, "settings-dialog-playback-light");
             }
             223 => {
-                s.settings_dropdown = Some("jump");
+                s.settings_ui.open_dropdown = Some("jump");
                 tx.resize_window_instant((992., 558.));
             }
             224 => {
@@ -254,8 +310,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 s.settings.scheme = rune::ColorScheme::Light;
                 tx.set_color_scheme(s.settings.scheme);
                 s.appearance(true, tx);
-                s.settings_tab = crate::SettingsTab::Appearance;
-                s.settings_dropdown = None;
+                s.settings_ui.select_tab(crate::SettingsTab::Appearance);
                 tx.resize_window_instant((992., 558.));
             }
             226 => {
@@ -263,8 +318,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 snapshot(tx, "settings-appearance-light");
             }
             227 => {
-                s.settings_tab = crate::SettingsTab::Playback;
-                s.settings_dropdown = None;
+                s.settings_ui.select_tab(crate::SettingsTab::Playback);
                 tx.resize_window_instant((992., 558.));
             }
             228 => {
@@ -276,7 +330,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 s.eq_settings_scope = crate::settings::EqScope::Video;
                 s.settings.scheme = rune::ColorScheme::Dark;
                 tx.set_color_scheme(s.settings.scheme);
-                s.settings_dropdown = Some("eq-scope-mode");
+                s.settings_ui.open_dropdown = Some("eq-scope-mode");
                 tx.resize_window_instant((992., 558.));
             }
             230 => {
@@ -284,8 +338,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 snapshot(tx, "eq-settings-dark");
             }
             231 => {
-                s.settings_dropdown = None;
-                s.settings_tab = crate::SettingsTab::About;
+                s.settings_ui.select_tab(crate::SettingsTab::About);
                 s.settings.scheme = rune::ColorScheme::Light;
                 tx.set_color_scheme(s.settings.scheme);
                 tx.resize_window_instant((992., 558.));
@@ -317,6 +370,9 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                         ),
                         asset_name: Some("PlayerLand-Windows-x64.zip".into()),
                         published_at: Some("2026-12-22".into()),
+                        is_prerelease: false,
+                        is_patch: false,
+                        revision_stamp: None,
                     },
                     false,
                 );
@@ -400,13 +456,13 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             tx.resize_window_instant((992., 558.));
         }
         3 => {
-            assert!(s.preferences && s.settings_tab == SettingsTab::Help);
+            assert!(s.settings_ui.is_open() && s.settings_ui.tab == SettingsTab::Help);
             tx.resize_window_instant((994., 558.));
             snapshot(tx, "keys");
         }
         4 => {
             s.key(&Key::Escape.into(), tx);
-            assert!(!s.preferences);
+            assert!(!s.settings_ui.is_open());
             s.dragging = true;
             tx.resize_window_instant((992., 558.));
             snapshot(tx, "drop");
@@ -519,7 +575,9 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             tx.resize_window_instant((992., 558.));
         }
         24 => {
-            assert!(s.preferences && s.media.playing() && s.media.time > SETTINGS_TIME.get());
+            assert!(
+                s.settings_ui.is_open() && s.media.playing() && s.media.time > SETTINGS_TIME.get()
+            );
             tx.resize_window_instant((994., 558.));
             snapshot(tx, "appearance");
         }
@@ -540,7 +598,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             snapshot(tx, "light");
         }
         27 => {
-            s.settings_tab = SettingsTab::Playback;
+            s.settings_ui.select_tab(SettingsTab::Playback);
             tx.resize_window_instant((994., 558.));
         }
         28 => {
@@ -555,7 +613,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             tx.resize_window_instant((992., 558.));
         }
         30 => {
-            assert!(!s.preferences && s.media.phase == Phase::Paused);
+            assert!(!s.settings_ui.is_open() && s.media.phase == Phase::Paused);
             tx.resize_window_instant((994., 558.));
             snapshot(tx, "file-info");
         }
@@ -611,6 +669,8 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             tx.resize_window_instant((992., 558.));
         }
         39 => {
+            assert!(s.showing_home() && s.has_background_playback());
+            s.stop_background(tx);
             assert!(s.media.file.is_none() && !s.media.loaded() && s.media.duration == 0.);
             assert_eq!(s.media.phase, Phase::Idle);
             assert!(s.return_frame.is_none());
@@ -649,8 +709,8 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
                 tx,
             );
             s.open_settings(SettingsTab::Appearance, tx);
-            s.settings_search = TextEdit::new("外观");
-            s.settings_focus = Some(2);
+            s.settings_ui.search = TextEdit::new("外观");
+            s.settings_ui.focused_item = Some(2);
             tx.resize_window_instant((992., 558.));
         }
         47 => {
@@ -773,7 +833,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
         }
         67 => tx.resize_window_instant((400., 280.)),
         68 => {
-            assert!(s.preferences && s.media.playing());
+            assert!(s.settings_ui.is_open() && s.media.playing());
             tx.resize_window_instant((402., 280.));
             snapshot(tx, "settings-modal-small");
         }
@@ -781,7 +841,7 @@ fn check(s: &mut Player, now: f64, tx: &mut Tx) -> bool {
             s.key(&Key::Escape.into(), tx);
         }
         70 => {
-            assert!(!s.preferences && s.media.playing());
+            assert!(!s.settings_ui.is_open() && s.media.playing());
             s.open_playlist_picker(tx);
             tx.resize_window_instant((992., 558.));
         }

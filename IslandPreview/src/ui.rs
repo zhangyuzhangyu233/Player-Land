@@ -1,7 +1,14 @@
 use crate::{Feedback, Panel, Player, icons::*};
 use ktp_core::Command;
 mod appearance;
+pub(crate) use appearance::{SettingsUiState, tab_by_shortcut as settings_tab_by_shortcut};
+mod bg_island;
+mod context_menu;
+pub(crate) use context_menu::{ContextMenuKind, ContextMenuState};
+pub(crate) mod desktop_backdrop;
 mod equalizer;
+mod glass_compositor;
+pub(crate) use glass_compositor::LiquidGlassCompositor;
 mod home;
 mod motion_icons;
 mod light;
@@ -9,8 +16,23 @@ pub(crate) use light::MusicLight;
 mod music;
 mod music_island;
 pub(crate) use music::LyricView;
+mod omni_search;
+pub(crate) use omni_search::{OmniCatalog, SearchScope};
 mod pip;
+mod sidebar;
+#[cfg(test)]
+pub(crate) use sidebar::SidebarMode;
+pub(crate) use sidebar::{
+    COMPACT_OVERLAY_MAX_W as SIDEBAR_COMPACT_MAX_W, SidebarSource, SidebarState, SidebarTab,
+    right_edge as sidebar_right_edge,
+};
+
+pub(crate) fn sidebar_stage_inset(s: &Player, w: f32) -> f32 {
+    sidebar::right_stage_inset(s, w, false)
+}
 mod update_island;
+mod voice_wave;
+pub(crate) use voice_wave::VoiceWave;
 use crate::{
     island::HoverGroup,
     palette::{self, Palette},
@@ -24,6 +46,16 @@ pub(crate) use music_island::{
 pub(crate) use music_island::{AnchorX, AnchorY, resolve_anchor_and_frame};
 pub(crate) use transport::{FILE_RISE, PILL_MAX_WIDTH, dock_top, width as island_width};
 
+/// Compile the element shaders off-thread after the first frame.
+pub(crate) fn prewarm_shader_specs() -> [rune::ShaderSpec; 4] {
+    [
+        home::shore_shader_spec(),
+        light::flow_shader_spec(),
+        transport::vol_flow_shader_spec(),
+        voice_wave::shader_spec(),
+    ]
+}
+
 #[derive(Clone, Copy)]
 struct Theme {
     accent: Color,
@@ -32,6 +64,7 @@ struct Theme {
     fg: Color,
     base: Color,
     glass: bool,
+    high_contrast: bool,
     motion: bool,
     light: bool,
     scale: f32,
@@ -39,9 +72,11 @@ struct Theme {
 impl Theme {
     fn new(s: &Player, cx: &mut Cx<Player>) -> Self {
         let light = !s.settings.scheme.is_dark(cx.system_dark());
-        let motion = s.settings.motion;
+        let motion = s.settings.motion && !cx.system_reduced_motion();
         cx.reduced_motion(!motion);
-        let glass = s.settings.glass;
+        // Apple HIG Accessibility: automatically respect OS Reduce Transparency & Increase Contrast.
+        let glass = s.settings.glass && !cx.system_reduced_transparency();
+        let high_contrast = cx.system_increased_contrast();
         let p = match s.settings.accent {
             Accent::Video => s.adaptive.at(s.now, motion),
             Accent::Mint => Palette::default(),
@@ -53,6 +88,7 @@ impl Theme {
             wash: p.wash,
             secondary: palette::legible(p.secondary, false),
             glass,
+            high_contrast,
             motion,
             light,
             scale: s.settings.text_scale.factor(),
@@ -71,11 +107,6 @@ impl Theme {
 
     fn line_px(self, base: f32) -> f32 {
         (base * self.scale).round()
-    }
-
-    /// 20pt / lh 26 — page headings.
-    fn ty_display(self) -> TextStyle {
-        TextStyle::new(self.font_px(20.), 500.).lh(self.line_px(26.))
     }
 
     /// 16pt / lh 22 — dialog titles, topbar section title, empty-state heading.
@@ -183,6 +214,18 @@ fn speed(v: f64) -> String {
     }
 }
 
+fn overlay_scrim(key: &'static str, w: f32, h: f32, theme: Theme, enter: f32, exit: f32) -> El {
+    let scrim = el().key(key).absolute(0., 0.).size(w, h);
+    if theme.motion {
+        scrim.transition(Transition::opacity()).transition_motion(
+            Curve::tween(enter, Easing::EASE_OUT),
+            Curve::tween(exit, Easing::EASE_IN_OUT),
+        )
+    } else {
+        scrim.transition(Transition::none())
+    }
+}
+
 fn floating(surface: El, distance: f32) -> El {
     surface
         .transition(Transition::offset(0., distance).combined(Transition::opacity()))
@@ -249,7 +292,14 @@ fn sliding_plate(key: &'static str, rect: [f32; 4], radius: f32, fill: Color, th
         .fill(fill);
     if theme.motion {
         plate
-            .frame_motion(Curve::Spring(Spring::new(0.22, 0.0)))
+            .lead(Spring::new(0.18, 0.22), Spring::new(0.33, 0.10))
+            .motion_intent(rune::MotionIntent::OVERSHOOT)
+            .motion_blur(
+                rune::MotionBlur::auto()
+                    .with_shutter_angle(105.0)
+                    .with_smooth_shutter(true)
+                    .with_max_radius(8.0),
+            )
             .transition(Transition::opacity())
             .transition_motion(
                 Curve::tween(0.10, Easing::EASE_OUT),
@@ -261,9 +311,8 @@ fn sliding_plate(key: &'static str, rect: [f32; 4], radius: f32, fill: Color, th
 }
 
 enum Header {
-    Home,
-    Player,
-    SettingsPage,
+    Home { has_bg_playback: bool },
+    Player { chapters_open: bool },
 }
 
 fn header(
@@ -275,7 +324,7 @@ fn header(
     full: bool,
     theme: Theme,
 ) -> El {
-    let fg = if matches!(kind, Header::Player) {
+    let fg = if matches!(kind, Header::Player { .. }) {
         white()
     } else {
         theme.fg
@@ -285,25 +334,25 @@ fn header(
     let win = if small { 36. } else { 46. };
     let mut left = row().gap(8.).center_y();
     let mut buttons = row().center_y();
-    if matches!(kind, Header::SettingsPage) {
-        left = left
-            .child(
-                button(
-                    "dismiss-settings",
-                    "返回  Esc",
-                    icon(&RETURN, 19.).color(fg),
-                    |s, tx| s.appearance(false, tx),
-                )
-                .transition(Transition::none())
-                .hover(fg.alpha(0.09))
-                .press(fg.alpha(0.15)),
+    if let Header::Home { has_bg_playback } = kind {
+        if has_bg_playback {
+            let pip = button(
+                "pip",
+                if audio_mode {
+                    "灵动音乐岛  P"
+                } else {
+                    "画中画  P"
+                },
+                icon(if audio_mode { &MARK } else { &PIP }, 19.).color(fg),
+                Player::toggle_mini,
             )
-            .child(
-                styled_text("设置", theme.ty_heading())
-                    .color(fg)
-                    .transition(Transition::none()),
-            );
-    } else if matches!(kind, Header::Home) {
+            .transition(Transition::none())
+            .size(40., 36.)
+            .radius(10.)
+            .hover(fg.alpha(0.10))
+            .press(fg.alpha(0.16));
+            buttons = buttons.child(pip);
+        }
         let settings = button(
             "settings",
             "设置  F2",
@@ -324,12 +373,29 @@ fn header(
                     .transition(Transition::none()),
             );
     } else {
-        left = left.child(button(
-            "home",
-            "返回首页  Ctrl+W",
-            icon(&RETURN, 20.).color(fg),
-            Player::home,
-        ));
+        let chapters_open = matches!(kind, Header::Player { chapters_open: true });
+        left = left
+            .child(button(
+                "home",
+                "返回首页  Ctrl+W",
+                icon(&RETURN, 20.).color(fg),
+                Player::home,
+            ))
+            .child(
+                button(
+                    "chapters",
+                    "播放队列与章节",
+                    icon(&QUEUE, 20.).color(if chapters_open { theme.accent } else { fg }),
+                    |s, tx| {
+                        s.toggle_sidebar_pinned(tx);
+                    },
+                )
+                .fill(if chapters_open {
+                    theme.accent.alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
+                }),
+            );
         let pip = button(
             "pip",
             if audio_mode {
@@ -355,7 +421,9 @@ fn header(
         );
     }
     if !full {
-        let route_min = matches!(kind, Header::Player) && minimize_to_mini;
+        let route_min = (matches!(kind, Header::Player { .. })
+            || matches!(kind, Header::Home { has_bg_playback: true }))
+            && minimize_to_mini;
         buttons = buttons
             .child(
                 button(
@@ -410,7 +478,7 @@ fn header(
         .pr(4.)
         .child(left.transition(Transition::none()))
         .child(buttons.transition(Transition::none()));
-    if matches!(kind, Header::Player) {
+    if matches!(kind, Header::Player { .. }) {
         bar
     } else {
         bar.transition(Transition::none()).mount_whole()
@@ -533,127 +601,21 @@ fn above_dock(s: &Player, theme: Theme, w: f32, x: f32, y: f32, full: bool) -> O
             }
         }
         Some(Panel::Chapters) => {
-            if !s.queue.items.is_empty() {
-                let heading = match &s.queue.label {
-                    Some(name) => format!("播放队列 · {name}"),
-                    None => "播放队列".into(),
-                };
-                push_section(&mut items, &mut cursor_y, &heading);
-                let order_idx = option_ys.len();
-                let order_label = format!("播放顺序 · {}", s.settings.play_order.label());
-                let order_row_content = row()
-                    .gap(8.)
-                    .center_y()
-                    .child(motion_icons::order_icon(
-                        s.settings.play_order,
-                        false,
-                        theme.accent,
-                        16.,
-                        theme,
+            // While the left playlist sidebar is open, suppress the resting title capsule above
+            // the dock and show ONLY transient live feedback for play order, jump, and speed.
+            if !s.island.expanded
+                || s.scrub.is_some()
+                || !matches!(
+                    s.toast,
+                    Some((
+                        Feedback::Order(_) | Feedback::Jump(_) | Feedback::Speed(_),
+                        _
                     ))
-                    .child(
-                        styled_text(order_label.clone(), ct.ty_sub_strong())
-                            .color(white())
-                            .max_w((label_max_w - 24.).max(90.))
-                            .truncate_fade(),
-                    );
-                let order_item = option_row(
-                    theme.accent,
-                    opt_h,
-                    "queue-order".into(),
-                    order_label,
-                    order_row_content,
-                    false,
-                    order_idx,
-                    Player::cycle_play_order,
-                );
-                push_opt(&mut items, &mut option_ys, &mut cursor_y, order_item);
-
-                for (i, path) in s.queue.items.iter().enumerate() {
-                    let selected = i == s.queue.index;
-                    let title = crate::library::file_label(path);
-                    let idx = option_ys.len();
-                    let item = option(
-                        ct,
-                        opt_h,
-                        label_max_w,
-                        format!("queue-{i}"),
-                        title,
-                        selected,
-                        idx,
-                        move |s, tx| s.open_queue_index(i, None, tx),
-                    );
-                    push_opt(&mut items, &mut option_ys, &mut cursor_y, item);
-                }
-            }
-            if !s.media.chapters.is_empty() || s.queue.items.is_empty() {
-                push_section(&mut items, &mut cursor_y, "章节");
-                let current = s
-                    .media
-                    .chapters
-                    .iter()
-                    .rposition(|c| c.start <= s.media.time);
-                let time_style = ct.ty_sub_num_regular();
-                let time_w = rune::text::advance(
-                    if s.media.duration >= 3600. {
-                        "0:00:00"
-                    } else {
-                        "00:00"
-                    },
-                    time_style,
                 )
-                .ceil()
-                    + 2.;
-                for (i, c) in s.media.chapters.iter().enumerate() {
-                    let start = c.start;
-                    let selected = Some(i) == current;
-                    let stamp = clock(start);
-                    let fg = if selected { theme.accent } else { white() };
-                    let row_content = row()
-                        .gap(10.)
-                        .center_y()
-                        .child(row().w(time_w).h(18.).center_y().child(
-                            styled_text(stamp.clone(), time_style).color(if selected {
-                                theme.accent.alpha(0.86)
-                            } else {
-                                white().alpha(0.58)
-                            }),
-                        ))
-                        .child(
-                            styled_text(c.name.clone(), ct.ty_body())
-                                .max_w((inner_w - 50. - time_w).max(60.))
-                                .truncate_fade()
-                                .color(fg),
-                        );
-                    let idx = option_ys.len();
-                    let item = option_row(
-                        theme.accent,
-                        opt_h,
-                        format!("chap-{i}"),
-                        format!("{stamp} {}", c.name),
-                        row_content,
-                        selected,
-                        idx,
-                        move |s, _| s.seek(start, true),
-                    );
-                    push_opt(&mut items, &mut option_ys, &mut cursor_y, item);
-                }
-                if s.media.chapters.is_empty() {
-                    push_section(&mut items, &mut cursor_y, "这部影片没有章节标记");
-                }
+            {
+                return None;
             }
-            let idx = option_ys.len();
-            let switch = option(
-                ct,
-                opt_h,
-                label_max_w,
-                "switch-playlist".into(),
-                "切换播放列表…".into(),
-                false,
-                idx,
-                Player::open_playlist_picker,
-            );
-            push_opt(&mut items, &mut option_ys, &mut cursor_y, switch);
+            return Some(transport::file_capsule(s, theme, w, x, y, full));
         }
         Some(Panel::Tracks) => {
             push_section(&mut items, &mut cursor_y, "字幕");
@@ -733,20 +695,31 @@ fn above_dock(s: &Player, theme: Theme, w: f32, x: f32, y: f32, full: bool) -> O
             return Some(transport::file_capsule(s, theme, w, x, y, full));
         }
         None => {
-            if !s.island.expanded
-                || s.scrub.is_some()
-                || (s.seek_hover.is_some() && !transport::has_expanded_live_activity(s, w))
-            {
+            if !s.island.expanded || s.scrub.is_some() {
+                return None;
+            }
+            if s.sidebar_open() {
+                // EdgePeek (or sidebar open with panel=None): suppress the resting title capsule
+                // and allow ONLY play order, jump, and speed live feedback pills above the dock.
+                if !matches!(
+                    s.toast,
+                    Some((
+                        Feedback::Order(_) | Feedback::Jump(_) | Feedback::Speed(_),
+                        _
+                    ))
+                ) {
+                    return None;
+                }
+                return Some(transport::file_capsule(s, theme, w, x, y, full));
+            }
+            if s.seek_hover.is_some() && !transport::has_expanded_live_activity(s, w) {
                 return None;
             }
             return Some(transport::file_capsule(s, theme, w, x, y, full));
         }
     }
     let h = (cursor_y + 12.).min(y - 22.);
-    let pos = match s.panel {
-        Some(Panel::Chapters) if w < transport::COMPACT => (x, y - h - 10.),
-        _ => (x + w - panel_w, y - h - 9.),
-    };
+    let pos = (x + w - panel_w, y - h - 9.);
     let mut content = el()
         .size(inner_w, cursor_y)
         .on_hover_change(|s: &mut Player, over, tx| {
@@ -762,27 +735,30 @@ fn above_dock(s: &Player, theme: Theme, w: f32, x: f32, y: f32, full: bool) -> O
         content = content.child(sliding_plate(
             "flyout-hover",
             [0., opt_y, inner_w, opt_h],
-            9.,
+            10.,
             white().alpha(0.11),
             theme,
         ));
     }
     content = content.child(col().key("flyout-items").w_full().children(items));
-    let menu = transport::glass_surface(col(), theme)
+    // Apple HIG Materials: Speed / Tracks / Queue flyouts use Regular Liquid Glass with
+    // exact concentric corner radii (`outer 16pt - pad 6pt = 10pt` inner hover capsule).
+    let menu = transport::glass_surface(el(), theme)
         .key("flyout")
         .size(panel_w, h)
         .absolute(pos.0, pos.1)
         .radius(16.)
         .continuous_corners()
-        .padding(6.)
         .on_press(|_: &mut Player| {})
         .child(
             col()
-                .w_full()
-                .h(h - 12.)
+                .absolute(6., 6.)
+                .size(panel_w - 12., (h - 12.).max(0.))
                 .scroll(ScrollSpec::default())
+                .scroll_edge_fade(14.)
                 .child(content),
         );
+    let menu = transport::liquid_glass_on(menu, 16., transport::GlassMode::Regular, theme, None);
     Some(zoom_popup(menu, 1.045, theme))
 }
 
@@ -792,32 +768,46 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
     let (w, h) = cx.window_size();
     let full = cx.is_full_screen();
     let theme = Theme::new(s, cx);
-    let bg = if s.media.file.is_some() {
+    let energize = if s.scrub.is_some() || s.adjusting_volume {
+        1.0
+    } else if s.panel.is_some() || s.island.expanded {
+        0.25
+    } else {
+        0.0
+    };
+    glass_compositor::publish_interaction(s.pointer.map(|(x, y)| [x, y]), energize);
+    glass_compositor::publish_tuning(s.settings.glass_tuning);
+    let bg = if !s.showing_home() {
         Color::BLACK
     } else if cx.window_backdrop().is_active() && theme.glass {
         theme.base.alpha(0.80)
     } else {
         theme.base
     };
+    let maximized = cx.is_maximized();
     let mut root = el()
         .key("window")
         .size(w, h)
         .fill(bg)
+        .on_layout_tx(move |s: &mut Player, [_, _, width, height], tx| {
+            s.observe_window_size(width, height, maximized, full, tx);
+            tx.live_only();
+        })
         .hover_motion_within(
             Curve::tween(0.12, Easing::EASE_OUT),
             Curve::tween(0.18, Easing::EASE_OUT),
         )
         .on_drop_hover(|s: &mut Player, over, _| {
-            s.dragging = over && !s.preferences;
+            s.dragging = over && !s.settings_ui.is_open();
         })
         .on_drop_files(|s: &mut Player, paths, tx| {
-            if !s.preferences
+            if !s.settings_ui.is_open() && !s.is_audio_island()
                 && let Some(file) = paths.first()
             {
                 s.open(file.clone(), tx)
             }
         });
-    if s.media.file.is_none() {
+    if s.showing_home() {
         if s.settings.motion
             && let Some(frame) = &s.return_frame
             && frame.opacity(s.now) > 0.
@@ -832,26 +822,33 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                     .opacity(frame.opacity(s.now)),
             );
         }
-        let (page, kind) = if s.preferences {
-            (appearance::view(s, w, h, theme), Header::SettingsPage)
-        } else {
-            (home::view(s, w, h, theme), Header::Home)
-        };
-        root = root.child(page).child(header(
-            kind,
-            false,
-            false,
-            w,
-            cx.is_maximized(),
-            full,
-            theme,
-        ));
+        root = root
+            .child(home::view(s, w, h, theme))
+            .child(header(
+                Header::Home {
+                    has_bg_playback: s.has_background_playback(),
+                },
+                s.is_audio_media(),
+                s.settings.minimize_to_mini,
+                w,
+                cx.is_maximized(),
+                full,
+                theme,
+            ));
+        if s.has_background_playback() {
+            root = root.child(bg_island::view(s, w, h, theme));
+        }
     } else if s.is_audio_island() {
         root = root
             .fill(Color::TRANSPARENT)
+            .on_window_focus(|s: &mut Player, focused, tx| {
+                if !focused {
+                    music_island::dismiss_search_on_blur(s, tx);
+                }
+            })
             .child(music_island::view(s, w, h, theme));
     } else {
-        if !s.preferences && !s.playlist_picker {
+        if !s.settings_ui.is_open() && !s.playlist_picker && !s.omni_overlay {
             root = root
                 .on_pointer_move_local(Player::pointer_move)
                 .on_wheel(Player::wheel);
@@ -874,11 +871,17 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                 }
                 tx.live_only();
             })
-            .cursor(if s.controls.visible() || s.preferences || s.playlist_picker {
-                Cursor::Default
-            } else {
-                Cursor::Hidden
-            });
+            .cursor(
+                if s.controls.visible()
+                    || s.settings_ui.is_open()
+                    || s.playlist_picker
+                    || s.omni_overlay
+                {
+                    Cursor::Default
+                } else {
+                    Cursor::Hidden
+                },
+            );
         screen = if audio {
             screen.child(music::view(s, w, h, theme))
         } else {
@@ -886,30 +889,40 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
         };
         screen = if s.pip {
             // In PiP, drag anywhere on the video to move the floating window, single-click to
-            // toggle the PiP Dynamic Island, or double-click to return to the main window.
-            screen.on_drag(|s: &mut Player, d: &mut rune::Drag, tx| match d.phase {
-                rune::Phase::Down => {
-                    d.data = 0.;
-                    if d.clicks >= 2 {
-                        d.data = 1.;
-                        s.exit_pip(tx);
+            // toggle the PiP Dynamic Island, double-click to return, or right-click for PiP menu.
+            screen
+                .on_secondary_press(|s: &mut Player, p, tx| {
+                    s.open_context_menu(p.x, p.y, ContextMenuKind::Pip, tx);
+                })
+                .on_drag(|s: &mut Player, d: &mut rune::Drag, tx| match d.phase {
+                    rune::Phase::Down => {
+                        d.data = 0.;
+                        if d.clicks >= 2 {
+                            d.data = 1.;
+                            s.exit_pip(tx);
+                        }
                     }
-                }
-                rune::Phase::Move => {
-                    if d.data == 0. && d.dx.hypot(d.dy) >= 4. {
-                        d.data = 1.;
-                        tx.drag_window();
+                    rune::Phase::Move => {
+                        if d.data == 0. && d.dx.hypot(d.dy) >= 4. {
+                            d.data = 1.;
+                            tx.drag_window();
+                        }
                     }
-                }
-                rune::Phase::Up => {
-                    if !d.cancelled() && d.data == 0. && d.clicks == 1 {
-                        s.screen_press(tx);
+                    rune::Phase::Up => {
+                        if !d.cancelled() && d.data == 0. && d.clicks == 1 {
+                            s.screen_press(tx);
+                        }
                     }
-                }
-            })
+                })
         } else {
             screen
                 .on_background_press(Player::screen_press)
+                .on_secondary_press(|s: &mut Player, p, tx| {
+                    if s.media.loaded() {
+                        s.reveal(tx);
+                        s.open_context_menu(p.x, p.y, ContextMenuKind::Stage, tx);
+                    }
+                })
                 .on_double_press(|s: &mut Player, tx: &mut Tx| {
                     s.reveal(tx);
                     tx.toggle_full_screen();
@@ -918,11 +931,10 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
         root = root.child(screen);
         if s.pip {
             root = root.child(pip::view(s, w, h, theme));
-        } else if s.preferences {
-            root = root.child(appearance::dialog(s, w, h, theme));
-        } else if s.playlist_picker {
-            root = root.child(home::picker_overlay(s, w, h, theme));
-        } else {
+        } else if !s.settings_ui.is_open() && !s.omni_overlay && !s.playlist_picker {
+            if s.sidebar_open() && s.media.loaded() && sidebar::is_compact_overlay(w) {
+                root = root.child(sidebar::compact_scrim(w, h, theme));
+            }
             if s.controls.visible() && !full && !s.island.quiet_chrome {
                 root = root
                     .child(
@@ -937,7 +949,9 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                     )
                     .child(floating(
                         header(
-                            Header::Player,
+                            Header::Player {
+                                chapters_open: s.sidebar_open(),
+                            },
                             s.is_audio_media(),
                             s.settings.minimize_to_mini,
                             w,
@@ -949,11 +963,25 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                     ));
             }
             let switching_track = matches!(s.toast, Some((Feedback::Track { .. }, _)));
-            let dock_visible = s.controls.visible() || audio;
+            let dock_visible = (s.controls.visible() || audio) && !sidebar::hides_dock(s, w, h);
             if (s.media.loaded() || switching_track) && dock_visible {
-                let width = transport::width(w);
-                let x = (w - width) / 2.;
-                let y = dock_top(w, h);
+                let stage_x = sidebar::right_stage_inset(s, w, full);
+                let stage_w = (w - stage_x).max(0.);
+                let width = if stage_x > 0. {
+                    transport::width(stage_w).max(344.0_f32.min((w - 24.).max(200.)))
+                } else {
+                    transport::width(w)
+                };
+                let x = if stage_x > 0. {
+                    if stage_w >= width + 12. {
+                        stage_x + (stage_w - width) * 0.5
+                    } else {
+                        (w - width - 10.).max(10.)
+                    }
+                } else {
+                    (w - width) * 0.5
+                };
+                let y = transport::dock_top_for_width(width, h);
                 root = root.child(dock(s, width, x, y, full, theme));
                 if s.controls.visible()
                     && let Some(overlay) = above_dock(s, theme, width, x, y, full)
@@ -969,17 +997,38 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
                         .child(styled_text(if audio { "正在打开音频…" } else { "正在打开视频…" }, theme.ty_body())),
                 );
             }
+            if s.sidebar_open() && s.media.loaded() {
+                root = root.child(sidebar::view(s, w, h, full, theme));
+            }
         }
     }
 
-    if s.playlist_modal.is_some() {
-        root = root.child(home::playlist_modal(s, w, h, theme));
+    // Rune retires a removed subtree as a unit. Keep the host mounted so
+    // scrims and glass surfaces can enter and exit independently.
+    if !s.pip && !s.is_audio_island() {
+        let host = el()
+            .key("overlay-host")
+            .absolute(0., 0.)
+            .size(w, h)
+            .transition(Transition::none());
+        root = root.child(if s.settings_ui.is_open() {
+            appearance::dialog(host, s, w, h, theme)
+        } else if !s.showing_home() && s.omni_overlay {
+            home::omni_overlay_view(host, s, w, h, theme)
+        } else if !s.showing_home() && s.playlist_picker {
+            home::picker_overlay(host, s, w, h, theme)
+        } else {
+            host
+        });
     }
 
     let allow_update_island = !s.pip
         && !s.is_audio_island()
         && !full
-        && (s.media.file.is_none() || s.controls.visible() || s.preferences || s.updater.expanded);
+        && (s.showing_home()
+            || s.controls.visible()
+            || s.settings_ui.is_open()
+            || s.updater.expanded);
     if allow_update_island
         && let Some((scrim, island)) = update_island::view(s, w, h, theme)
     {
@@ -989,8 +1038,16 @@ pub fn view(s: &Player, cx: &mut Cx<Player>) -> El {
         root = root.child(island);
     }
 
-    if let Some((feedback, _)) = &s.toast {
-        root = root.child(feedback_view(feedback, w, h, s.media.file.is_some(), theme));
+    if let Some(ctx_menu) = context_menu::view(s, w, h, full, theme) {
+        root = root.child(ctx_menu);
+    }
+
+    if let Some((feedback, _)) = &s.toast
+        && !matches!(feedback, Feedback::Message(msg) if s.showing_home()
+            && s.home_drawer.is_none() && s.home_search.text.is_empty()
+            && s.error.as_ref() == Some(msg))
+    {
+        root = root.child(feedback_view(feedback, w, h, !s.showing_home(), theme));
     }
     root
 }
@@ -1048,6 +1105,36 @@ mod tests {
     use super::*;
     use rune::{Env, Key, Runtime};
 
+    // Check the actual paint stream. A glass child inside a fading parent can
+    // have the right bounds and a valid backdrop but sample an empty layer.
+    fn window_glass<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<f32> {
+        // Account for anchor rounding and per-edge snapping in device pixels.
+        let edges = |[x, y, w, h]: [f32; 4]| [x, y, x + w, y + h];
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))?
+            .rect;
+        let mut depth = 0;
+        for instance in &rt.instances {
+            match instance.kind() {
+                Some(rune::render::Kind::Layer) => depth += 1,
+                Some(rune::render::Kind::LayerEnd) => depth -= 1,
+                _ => {}
+            }
+            if depth == 0
+                && instance.effect_mark() == Some(glass_compositor::LIQUID_GLASS_MARK)
+                && edges(instance.rect)
+                    .iter()
+                    .zip(edges(rect))
+                    .all(|(px, pt)| (px - pt * rt.env.scale).abs() <= 1.)
+            {
+                return Some(instance.fill[3]);
+            }
+        }
+        None
+    }
+
     fn fixture(size: (f32, f32)) -> Runtime<Player> {
         let mut s = Player::new(None);
         s.media.phase = ktp_core::Phase::Playing;
@@ -1095,24 +1182,38 @@ mod tests {
             for key in ["file-info", "screen", "dock", "open", "home", "loading", "shortcuts"] {
                 assert!(rt.find(key).is_none(), "unexpected {key} on home");
             }
-            tap(&mut rt, "welcome-open-video");
+            assert!(rt.find("home-search-box").is_some());
+            assert!(rt.find("home-action-dock").is_some());
+            assert!(rt.find("tab-recent").is_some());
+            assert!(rt.find("source-picker").is_some());
+            assert!(rt.find("welcome-new-playlist").is_none());
+            assert!(rt.find("pick-file").is_none());
+            // Opening New Playlist (e.g. when pinned or triggered) also exposes "仅打开文件".
+            rt.update(|s, tx| s.toggle_home_drawer(crate::HomeDrawer::NewPlaylist, tx));
+            rt.frame(0.25);
+            assert!(rt.find("drawer-pick-file").is_some());
+            tap(&mut rt, "drawer-pick-file");
             assert!(rt.file_dialog().is_some());
             rt.resolve_file_dialog(None).unwrap();
             rt.frame(0.2);
             assert!(rt.state.media.file.is_none() && rt.file_dialog().is_none());
-            // F1 opens the full-page Settings on the Help tab directly.
+            rt.key(Key::Escape.into());
+            rt.frame(0.2);
+            // F1 opens the unified Liquid Glass Settings modal directly on the Help tab.
             rt.key(Key::Function(1).into());
             rt.frame(0.2);
             assert!(
-                rt.state.preferences
-                    && rt.state.settings_tab == crate::SettingsTab::Help
+                rt.state.settings_ui.is_open()
+                    && rt.state.settings_ui.tab == crate::SettingsTab::Help
+                    && rt.find("settings-dialog").is_some()
+                    && window_glass(&rt, "settings-dialog").is_some()
                     && rt.find("settings-page").is_some()
                     && rt.find("settings-search").is_some()
                     && rt.find("key-guide").is_some()
             );
             rt.key(Key::Escape.into());
             rt.frame(0.3);
-            assert!(!rt.state.preferences && rt.find("key-guide").is_none());
+            assert!(!rt.state.settings_ui.is_open() && rt.find("key-guide").is_none());
             rt.key(Key::Command('o').into());
             rt.frame(0.4);
             assert!(rt.file_dialog().is_some());
@@ -1130,6 +1231,9 @@ mod tests {
                 .record_recent(std::path::Path::new("Intro.mp4"), 2., 30.);
             let mut rt = window(s, size);
             rt.window_focus(true);
+            // Open the Recent drawer via the right-side Recent icon button.
+            tap(&mut rt, "tab-recent");
+            rt.frame(0.3);
             let search = rt.find("home-search").unwrap();
             assert!(search.1 < rt.find("recent-0").unwrap().1);
             let frame = |key: &str| {
@@ -1146,10 +1250,9 @@ mod tests {
             rt.frame(0.1);
             rt.key(Key::Text("潮汐  .mkv".into()).into());
             rt.frame(0.3);
-            assert_eq!(rt.find("home-search").unwrap().1, search.1);
-            assert!(rt.find("recent-0").is_none() && rt.find("recent-1").is_some());
+            assert!(rt.find("home-omni-results").is_some() && rt.find("omni-hit-0").is_some());
             assert!(rt.find("clear-recent").is_none());
-            rt.key(Key::Text("x".into()).into());
+            rt.key(Key::Text("zzzz-no-match".into()).into());
             rt.frame(0.1);
             assert!(rt.find("home-no-results").is_some());
             rt.key(Key::Enter.into());
@@ -1177,42 +1280,76 @@ mod tests {
             s.library
                 .record_recent(std::path::Path::new("Sample.mp4"), 4., 60.);
             let mut rt = window(s, size);
-            let elements = rt.elements();
-            let rect = |key: &str| {
-                elements
+            let rect = |rt: &Runtime<Player>, key: &str| {
+                rt.elements()
                     .iter()
                     .find(|e| e.key.as_deref() == Some(key))
                     .unwrap()
                     .rect
             };
-            let [x, _, w, _] = rect("home-toolbar");
-            let [left, y, a, h] = rect("tab-recent");
-            let [center, _, b, _] = rect("playlist-tab");
-            let [open, top, side, height] = rect("pick-file");
-            let [search_x, _, search_w, _] = rect("home-search-box");
-            assert_eq!(side, height);
-            assert_eq!(h, height);
-            assert_eq!(top, y);
+            // Default Home search bar pins ONLY Recent and Playlist inside `home-action-dock`;
+            // New Playlist and Open File are opt-in in Settings ("四大金刚").
+            let default_pinned = rt.state.settings.home_pinned_actions;
             assert!(
-                (left - search_x).abs() < 0.5,
-                "toolbar left ({left}) != search left ({search_x})"
+                default_pinned.recent
+                    && default_pinned.playlist
+                    && !default_pinned.new_playlist
+                    && !default_pinned.open_file
             );
-            assert!(
-                (open + side - (search_x + search_w)).abs() < 0.5,
-                "toolbar right ({}) != search right ({})",
-                open + side,
-                search_x + search_w
-            );
-            assert!((a - b).abs() <= 1.0, "tabs must be 50/50 split: {a} vs {b}");
-            assert!((left - x - (x + w - open - side)).abs() < 1.);
-            assert!((0.0..=8.1).contains(&(center - left - a)));
-            assert!((0.0..=8.1).contains(&(open - center - b)));
-            assert!(
-                !elements
-                    .iter()
-                    .any(|e| e.text.as_deref() == Some("打开视频"))
-            );
+            assert!(rt.find("home-action-dock").is_some());
+            assert!(rt.find("tab-recent").is_some());
+            assert!(rt.find("source-picker").is_some());
+            assert!(rt.find("welcome-new-playlist").is_none());
+            assert!(rt.find("pick-file").is_none());
 
+            // Unpinning all 4 icons yields a 100% pure Home search capsule with no action dock.
+            rt.update(|s, tx| {
+                s.settings.home_pinned_actions = crate::settings::HomePinnedActions::NONE;
+                tx.animated();
+            });
+            rt.frame(0.2);
+            assert!(rt.find("home-action-dock").is_none());
+
+            // Pinning all 4 icons puts all 4 square icons cleanly inside `home-search-box`.
+            rt.update(|s, tx| {
+                s.settings.home_pinned_actions = crate::settings::HomePinnedActions::ALL;
+                tx.animated();
+            });
+            rt.frame(0.3);
+            let [search_x, search_y, search_w, search_h] = rect(&rt, "home-search-box");
+            let [dock_x, dock_y, dock_w, dock_h] = rect(&rt, "home-action-dock");
+            let [input_x, _, input_w, _] = rect(&rt, "home-search");
+            let recent_r = rect(&rt, "tab-recent");
+            let playlist_r = rect(&rt, "source-picker");
+            let new_r = rect(&rt, "welcome-new-playlist");
+            let open_r = rect(&rt, "pick-file");
+            assert!(open_r[0] > new_r[0] && open_r[0] + open_r[2] <= search_x + search_w + 0.5);
+            assert_eq!(search_h, dock_h);
+            assert!((search_y - dock_y).abs() < 0.5);
+            assert!(
+                dock_x >= search_x && dock_x + dock_w <= search_x + search_w + 0.5,
+                "action icons must sit INSIDE the unified search capsule: box {search_x}..{}, dock {dock_x}..{}",
+                search_x + search_w,
+                dock_x + dock_w
+            );
+            assert!(
+                input_x + input_w <= dock_x,
+                "search input must not overlap integrated action icons: input ends at {}, dock starts at {dock_x}",
+                input_x + input_w
+            );
+            for btn in [recent_r, playlist_r, new_r] {
+                assert!((btn[2] - btn[3]).abs() < 0.5, "action icon must stay square: {btn:?}");
+                assert!(
+                    btn[0] >= search_x && btn[0] + btn[2] <= search_x + search_w + 0.5,
+                    "icon {btn:?} must remain inside unified search box"
+                );
+            }
+            assert!(recent_r[0] < playlist_r[0] && playlist_r[0] < new_r[0]);
+
+            // Open the Playlist drawer and test the playlist switcher dropdown + new playlist modal.
+            tap(&mut rt, "source-picker");
+            rt.frame(0.3);
+            assert!(rt.find("home-drawer-card").is_some());
             tap(&mut rt, "source-caret");
             rt.frame(0.4);
             assert!(rt.find("source-add-playlist").is_some());
@@ -1232,20 +1369,272 @@ mod tests {
     }
 
     #[test]
+    fn home_background_press_returns_to_idle_in_one_click() {
+        for size in [(992., 558.), (400., 280.)] {
+            let mut rt = window(Player::new(None), size);
+            let dismiss = |rt: &mut Runtime<Player>| {
+                rt.pointer_down(4., size.1 * 0.5);
+                rt.pointer_up(4., size.1 * 0.5);
+                rt.frame(0.5);
+                assert!(rt.state.home_search.text.is_empty());
+                assert!(rt.state.home_drawer.is_none() && !rt.state.source_menu);
+                assert!(rt.state.playlist_modal.is_none());
+                assert!(rt.find("home-hero-header").is_some());
+            };
+            tap(&mut rt, "tab-recent");
+            rt.frame(0.5);
+            tap(&mut rt, "home-search");
+            rt.key(Key::Text("no-such-file".into()).into());
+            rt.frame(0.5);
+            tap(&mut rt, "home-no-results");
+            assert!(rt.find("home-omni-results").is_some());
+            dismiss(&mut rt);
+            rt.key(Key::Text("x".into()).into());
+            rt.frame(0.1);
+            assert!(rt.state.home_search.text.is_empty());
+            tap(&mut rt, "source-picker");
+            rt.frame(0.5);
+            tap(&mut rt, "source-caret");
+            rt.frame(0.5);
+            assert!(rt.state.source_menu);
+            dismiss(&mut rt);
+            rt.update(|s, tx| {
+                s.settings.home_pinned_actions = crate::settings::HomePinnedActions::ALL;
+                tx.animated();
+            });
+            rt.frame(0.3);
+            tap(&mut rt, "welcome-new-playlist");
+            rt.frame(0.5);
+            assert!(rt.state.playlist_modal.is_some());
+            dismiss(&mut rt);
+        }
+    }
+
+    #[test]
+    fn home_outside_click_respects_search_and_dropdown_regions() {
+        fn click_at(rt: &mut Runtime<Player>, x: f32, y: f32) {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.5);
+        }
+
+        fn rect_of(rt: &Runtime<Player>, key: &str) -> [f32; 4] {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        }
+
+        fn is_focused(rt: &Runtime<Player>, key: &str) -> bool {
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && e.focused && !e.exiting)
+        }
+
+        fn blank_point(rt: &Runtime<Player>, container: &str, avoid_dropdown: bool) -> (f32, f32) {
+            let r = rect_of(rt, container);
+            let area = r[2] * r[3];
+            let els = rt.elements();
+            let dropdown = els
+                .iter()
+                .find(|e| e.key.as_deref() == Some("source-dropdown") && !e.exiting)
+                .map(|e| e.rect);
+            let inside = |b: [f32; 4], x: f32, y: f32| {
+                x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]
+            };
+            for iy in 0..70 {
+                for ix in 0..90 {
+                    let x = r[0] + 14. + ix as f32 * 5.;
+                    let y = r[1] + 14. + iy as f32 * 5.;
+                    if x > r[0] + r[2] - 14. || y > r[1] + r[3] - 14. {
+                        continue;
+                    }
+                    let on_control = els.iter().any(|e| {
+                        (e.focusable
+                            || matches!(
+                                e.role,
+                                "button"
+                                    | "menuitem"
+                                    | "textbox"
+                                    | "switch"
+                                    | "checkbox"
+                                    | "slider"
+                            ))
+                            && e.rect[2] * e.rect[3] < area - 4.
+                            && inside(e.rect, x, y)
+                    });
+                    let in_dropdown =
+                        avoid_dropdown && dropdown.is_some_and(|d| inside(d, x, y));
+                    if !on_control && !in_dropdown {
+                        return (x, y);
+                    }
+                }
+            }
+            panic!("no blank point inside {container}");
+        }
+
+        for size in [(992., 558.), (400., 280.)] {
+            let mut rt = window(Player::new(None), size);
+            let assert_idle = |rt: &Runtime<Player>| {
+                assert!(rt.state.home_search.text.is_empty(), "query should be cleared");
+                assert_eq!(rt.state.home_search_scope, SearchScope::All);
+                assert!(rt.state.home_drawer.is_none(), "drawer should be closed");
+                assert!(!rt.state.source_menu, "switcher should be closed");
+                assert!(rt.state.playlist_modal.is_none(), "draft should be closed");
+                assert!(rt.find("home-omni-results").is_none());
+                assert!(rt.find("home-drawer-card").is_none());
+                assert!(rt.find("source-dropdown").is_none());
+                assert!(rt.find("home-hero-header").is_some(), "idle hero should return");
+            };
+
+            // 1. Search results: inner blanks / seam / search capsule never reset; outside does.
+            tap(&mut rt, "home-search");
+            rt.key(Key::Text("no-such-file".into()).into());
+            rt.frame(0.5);
+            assert!(rt.find("home-omni-results").is_some());
+            let (rx, ry) = blank_point(&rt, "home-omni-results", false);
+            click_at(&mut rt, rx, ry);
+            assert_eq!(rt.state.home_search.text, "no-such-file");
+            assert!(rt.find("home-omni-results").is_some());
+            let [x, y, w, h] = rect_of(&rt, "home-search-box");
+            click_at(&mut rt, x + w * 0.5, y + h);
+            assert_eq!(rt.state.home_search.text, "no-such-file");
+            assert!(rt.find("home-omni-results").is_some());
+            let bar = rect_of(&rt, "home-search-box");
+            click_at(&mut rt, bar[0] + 3., bar[1] + bar[3] * 0.5);
+            rt.frame(0.2);
+            assert_eq!(rt.state.home_search.text, "no-such-file");
+            assert!(is_focused(&rt, "home-search"), "home-search should hold focus");
+            tap(&mut rt, "omni-scope-settings");
+            assert_eq!(rt.state.home_search_scope, SearchScope::Settings);
+            assert_eq!(rt.state.home_search.text, "no-such-file");
+
+            click_at(&mut rt, 4., size.1 * 0.5);
+            assert_idle(&rt);
+            rt.key(Key::Text("x".into()).into());
+            rt.frame(0.1);
+            assert!(rt.state.home_search.text.is_empty(), "outside click must blur search");
+
+            // 2. Drawer card: interior blank keeps drawer open; right-side outside closes it.
+            tap(&mut rt, "tab-recent");
+            rt.frame(0.5);
+            assert!(rt.state.home_drawer == Some(crate::HomeDrawer::Recent));
+            let (dx, dy) = blank_point(&rt, "home-drawer-card", false);
+            click_at(&mut rt, dx, dy);
+            assert!(rt.state.home_drawer == Some(crate::HomeDrawer::Recent));
+            let [x, y, w, h] = rect_of(&rt, "home-search-box");
+            click_at(&mut rt, x + w * 0.5, y + h);
+            assert!(rt.state.home_drawer == Some(crate::HomeDrawer::Recent));
+            click_at(&mut rt, size.0 - 4., size.1 * 0.5);
+            assert_idle(&rt);
+
+            // 3. Source switcher dropdown: inner menu blank keeps it open; drawer blank closes
+            //    only the switcher; outside click restores idle Home in one click.
+            tap(&mut rt, "source-picker");
+            rt.frame(0.5);
+            tap(&mut rt, "source-caret");
+            rt.frame(0.5);
+            assert!(rt.state.source_menu && rt.find("source-dropdown").is_some());
+            let d = rect_of(&rt, "source-dropdown");
+            click_at(&mut rt, d[0] + d[2] * 0.5, d[1] + d[3] - 3.);
+            assert!(rt.state.source_menu && rt.find("source-dropdown").is_some());
+
+            let (px, py) = blank_point(&rt, "home-drawer-card", true);
+            click_at(&mut rt, px, py);
+            assert!(!rt.state.source_menu, "drawer interior click closes switcher");
+            assert!(rt.state.home_drawer == Some(crate::HomeDrawer::Playlist));
+            assert!(rt.find("home-hero-header").is_none());
+
+            tap(&mut rt, "source-caret");
+            rt.frame(0.3);
+            assert!(rt.state.source_menu);
+            click_at(&mut rt, 4., size.1 * 0.5);
+            assert_idle(&rt);
+
+            // 4. While switcher is open, clicking the search input focuses it (and closes the
+            //    switcher); clicking a search-bar dock button immediately runs that button.
+            tap(&mut rt, "source-picker");
+            rt.frame(0.5);
+            tap(&mut rt, "source-caret");
+            rt.frame(0.3);
+            assert!(rt.state.source_menu);
+            tap(&mut rt, "home-search");
+            rt.frame(0.3);
+            assert!(!rt.state.source_menu, "input focus dismisses switcher");
+            assert!(is_focused(&rt, "home-search"), "home-search should hold focus");
+            assert!(rt.state.home_drawer == Some(crate::HomeDrawer::Playlist));
+
+            tap(&mut rt, "source-caret");
+            rt.frame(0.3);
+            assert!(rt.state.source_menu);
+            tap(&mut rt, "tab-recent");
+            rt.frame(0.3);
+            assert!(!rt.state.source_menu);
+            assert!(
+                rt.state.home_drawer == Some(crate::HomeDrawer::Recent),
+                "dock button click must not be swallowed by open switcher"
+            );
+            click_at(&mut rt, 4., size.1 * 0.5);
+            assert_idle(&rt);
+
+            // 5. New Playlist form: typing and interior blank clicks keep the draft; outside
+            //    click discards it and returns to idle Home in one step.
+            rt.update(|s, tx| s.toggle_home_drawer(crate::HomeDrawer::NewPlaylist, tx));
+            rt.frame(0.5);
+            tap(&mut rt, "playlist-name-input");
+            rt.key(Key::Text("draft".into()).into());
+            rt.frame(0.3);
+            assert!(rt
+                .state
+                .playlist_modal
+                .as_ref()
+                .is_some_and(|draft| draft.name.text == "draft"));
+            let (nx, ny) = blank_point(&rt, "playlist-modal", false);
+            click_at(&mut rt, nx, ny);
+            assert!(rt
+                .state
+                .playlist_modal
+                .as_ref()
+                .is_some_and(|draft| draft.name.text == "draft"));
+            click_at(&mut rt, 4., size.1 * 0.5);
+            assert_idle(&rt);
+        }
+    }
+
+    #[test]
     fn home_empty_welcome_page_shows_brand_actions_and_full_backdrop() {
         let mut rt = window(Player::new(None), (992., 558.));
         assert!(rt.find("home-backdrop").is_some());
         assert!(rt.find("home-brand-logo").is_some());
-        assert!(rt.find("home-empty").is_some());
-        assert!(rt.find("home-toolbar").is_none());
+        assert!(rt.find("home-hero-header").is_some());
+        assert!(rt.find("home-search-box").is_some());
+        assert!(rt.find("home-action-dock").is_some());
+        assert!(rt.find("home-omni-badge").is_none(), "Search Everything graduated from experimental");
         assert!(
             rt.elements()
                 .iter()
                 .any(|e| e.text.as_deref() == Some("Player Land")),
-            "expected Player Land welcome headline"
+            "expected Player Land headline"
         );
-        assert!(rt.find("welcome-new-playlist").is_some());
-        assert!(rt.find("welcome-open-video").is_some());
+        assert!(rt.find("tab-recent").is_some());
+        assert!(rt.find("source-picker").is_some());
+        assert!(rt.find("welcome-new-playlist").is_none());
+        assert!(rt.find("pick-file").is_none());
+
+        // Enabling all 4 pinned actions brings "+ 新建" and "打开文件" right into the bar,
+        // and clicking "+ 新建" unfolds the New Playlist drawer with "仅打开文件" bottom-left.
+        rt.update(|s, tx| {
+            s.settings.home_pinned_actions = crate::settings::HomePinnedActions::ALL;
+            tx.animated();
+        });
+        rt.frame(0.3);
+        assert!(rt.find("welcome-new-playlist").is_some() && rt.find("pick-file").is_some());
+        tap(&mut rt, "welcome-new-playlist");
+        rt.frame(0.3);
+        assert!(rt.find("playlist-modal").is_some());
+        assert!(rt.find("home-drawer-card").is_some());
+        assert!(rt.find("playlist-modal-scrim").is_none());
         let rect_of = |rt: &Runtime<Player>, key: &str| {
             rt.elements()
                 .iter()
@@ -1253,74 +1642,77 @@ mod tests {
                 .unwrap()
                 .rect
         };
-        let new_pl_r = rect_of(&rt, "welcome-new-playlist");
-        let open_r = rect_of(&rt, "welcome-open-video");
+        let search_r = rect_of(&rt, "home-search-box");
+        let drawer_r = rect_of(&rt, "home-drawer-card");
         assert!(
-            (new_pl_r[2] - open_r[2]).abs() <= 0.5 && (new_pl_r[3] - open_r[3]).abs() <= 0.5,
-            "welcome action buttons must match 50/50 in size: {new_pl_r:?} vs {open_r:?}"
+            (drawer_r[1] - search_r[1] - search_r[3]).abs() < 1.,
+            "new-playlist drawer ({drawer_r:?}) should expand directly below search box ({search_r:?})"
         );
-
-        // Clicking "新建播放列表" opens the playlist creation modal.
-        tap(&mut rt, "welcome-new-playlist");
-        rt.frame(0.3);
-        assert!(rt.find("playlist-modal").is_some());
-        rt.key(Key::Escape.into());
-        rt.frame(0.3);
-        assert!(rt.find("playlist-modal").is_none());
-
-        // Clicking "打开文件" opens the media file dialog.
-        tap(&mut rt, "welcome-open-video");
+        let open_r = rect_of(&rt, "drawer-pick-file");
+        let cancel_r = rect_of(&rt, "cancel-playlist-modal");
+        assert!(
+            open_r[0] + open_r[2] < cancel_r[0] && (open_r[1] - cancel_r[1]).abs() < 2.,
+            "仅打开文件 ({open_r:?}) must sit at the bottom-left opposite Cancel ({cancel_r:?})"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("仅打开文件"))
+        );
+        // No keyboard shortcut hint pills on Home search bar.
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Ctrl+F") || t.contains("Ctrl + F"))),
+            "shortcut hints should be hidden on Home"
+        );
+        // Clicking "仅打开文件" inside the New Playlist drawer opens the media file dialog.
+        tap(&mut rt, "drawer-pick-file");
         assert!(rt.file_dialog().is_some());
         rt.resolve_file_dialog(None).unwrap();
         rt.frame(0.2);
 
-        // Populating recent history switches to the list card; clicking "清空记录" returns to Welcome!
+        rt.key(Key::Escape.into());
+        rt.frame(0.3);
+        assert!(rt.find("playlist-modal").is_none());
+
+        // Clicking the right-side "最近播放" icon toggles the Recent drawer; "清空记录" clears it.
         rt.update(|s, tx| {
             s.library
                 .record_recent(std::path::Path::new("WelcomeDemo.mp4"), 8., 90.);
             tx.instant();
         });
         rt.frame(0.2);
-        assert!(rt.find("home-backdrop").is_some());
-        assert!(rt.find("home-toolbar").is_some());
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.3);
+        assert!(rt.find("home-drawer-card").is_some());
         assert!(rt.find("recent-0").is_some());
         tap(&mut rt, "clear-recent");
         rt.frame(0.3);
-        assert!(rt.find("welcome-new-playlist").is_some());
-        assert!(rt.find("welcome-open-video").is_some());
-        let rect_of = |rt: &Runtime<Player>, key: &str| {
-            rt.elements()
-                .iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .unwrap()
-                .rect
-        };
-        let new_pl_r = rect_of(&rt, "welcome-new-playlist");
-        let open_r = rect_of(&rt, "welcome-open-video");
-        assert!(
-            (new_pl_r[2] - open_r[2]).abs() <= 0.5 && (new_pl_r[3] - open_r[3]).abs() <= 0.5,
-            "welcome action buttons must match 50/50 in size: {new_pl_r:?} vs {open_r:?}"
-        );
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some("Player Land"))
-        );
+        assert!(rt.find("home-drawer-empty").is_some());
+        assert!(rt.find("close-home-drawer").is_none());
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.3);
+        assert!(rt.find("home-hero-header").is_some());
     }
 
     #[test]
     fn first_tab_reaches_the_open_button() {
-        // On populated Home, the first Tab reaches the toolbar Open button directly.
         let mut s = Player::new(None);
+        s.settings.home_pinned_actions = crate::settings::HomePinnedActions::ALL;
         s.library
             .record_recent(std::path::Path::new("Sample.mp4"), 3., 60.);
         let mut rt = window(s, (992., 558.));
         rt.window_focus(true);
-        rt.key(Key::Tab.into());
-        rt.frame(0.1);
+        // Tab walks cleanly from the giant search input across all 4 pinned icons
+        // (Recent -> Playlist -> New -> Open File); pressing Enter opens the file dialog.
+        for _ in 0..5 {
+            rt.key(Key::Tab.into());
+            rt.frame(0.05);
+        }
         assert!(rt.has_focus());
         rt.key(Key::Enter.into());
-        rt.frame(0.2);
+        rt.frame(0.25);
         assert!(rt.file_dialog().is_some());
     }
 
@@ -1345,17 +1737,34 @@ mod tests {
     fn back_clears_current_media_and_playback_inputs() {
         for size in [(992., 558.), (400., 280.)] {
             let mut rt = fixture(size);
+            // Returning home keeps playback alive inside the persistent background island,
+            // while clearing playback-stage controls and ignoring stage-only hotkeys.
             tap(&mut rt, "home");
-            assert!(rt.find("pick-file").is_some());
+            rt.frame(0.3);
+            assert!(rt.find("tab-recent").is_some() && rt.find("source-picker").is_some());
+            assert!(rt.find("welcome-new-playlist").is_none() && rt.find("pick-file").is_none());
+            assert!(rt.find("pip").is_some(), "Home titlebar must offer mini-player when background playback is active");
+            assert!(rt.find("home-search-box").is_some());
+            assert!(rt.find("bg-player-island").is_some());
             assert!(rt.find("screen").is_none() && rt.find("dock").is_none());
+            assert!(rt.state.showing_home() && rt.state.has_background_playback());
+            rt.key(Key::Text("s".into()).into());
+            rt.frame(0.2);
+            assert!(rt.state.panel.is_none());
+
+            // Hovering the collapsed background island expands it; clicking close stops playback.
+            let (ix, iy) = rt.find("bg-player-island").unwrap();
+            rt.pointer_move(ix, iy);
+            rt.frame(0.25);
+            tap(&mut rt, "bg-island-close");
+            rt.frame(0.3);
             assert!(
                 rt.state.media.file.is_none()
                     && !rt.state.media.loaded()
                     && rt.state.media.tracks.is_empty()
+                    && !rt.state.has_background_playback()
+                    && rt.find("bg-player-island").is_none()
             );
-            rt.key(Key::Text("s".into()).into());
-            rt.frame(0.2);
-            assert!(rt.state.panel.is_none());
         }
     }
     #[test]
@@ -1467,7 +1876,7 @@ mod tests {
         rt.frame(0.1);
         // Expanded dock already shows the center Play/Pause morph button: no duplicate pause pill above.
         assert!(rt.find("paused").is_none());
-        assert!(rt.find("filename").is_some());
+        assert!(rt.find("file-info").is_some());
         // Collapsed mini island shows the play/pause status icon on the left of all text,
         // and briefly shows live play/pause feedback on state changes.
         rt.pointer_move(496., 270.);
@@ -1552,7 +1961,8 @@ mod tests {
             rt.frame(0.1);
             assert!(rt.find("seek").is_some());
             rt.frame(0.5);
-            assert!(rt.find("mini").is_some() && rt.find("mini-progress").is_some());
+            assert!(rt.find("mini").is_some() && rt.find("mini-time").is_some());
+            assert!(rt.find("mini-progress").is_none());
             for key in [
                 "seek",
                 "back",
@@ -1730,11 +2140,11 @@ mod tests {
             });
             rt.frame(0.5);
             let name = rt.state.name();
-            tap(&mut rt, "filename");
-            assert_eq!(rt.state.library.source, crate::library::HomeSource::Recent);
-            assert_eq!(rt.state.library.selected_playlist_index(), Some(0));
-            assert!(rt.state.media.file.is_none() && rt.file_dialog().is_none());
-            assert!(rt.find("recent-0").is_some() && rt.find("info-window").is_none());
+            tap(&mut rt, "home");
+            rt.frame(0.3);
+            assert!(rt.state.showing_home() && rt.state.has_background_playback());
+            assert!(rt.find("bg-player-island").is_some() && rt.file_dialog().is_none());
+            assert!(rt.find("info-window").is_none());
             let item = &rt.state.library.recent[0];
             assert_eq!(item.path.to_string_lossy(), name);
             assert_eq!(rt.state.library.frame_ms(&item.path), Some(21625));
@@ -1761,8 +2171,9 @@ mod tests {
                 });
             });
             rt.frame(0.4);
-            let (x, y) = rt.find("filename").unwrap();
+            let (x, y) = rt.find("file-info").unwrap();
             assert!((y + 26. - dock_top(w, h)).abs() < 1.);
+            assert!(rt.find("filename").is_none());
             assert!(rt.find("open").is_none());
             assert!(rt.find("mini").is_none());
             let labels = rt.elements();
@@ -1773,16 +2184,12 @@ mod tests {
                     .unwrap()
                     .rect
             };
-            let [left, top, width, height] = rect("filename");
-            let [arrow, arrow_top, side, arrow_h] = rect("file-info");
-            let [pill_left, _, pill_width, pill_height] = rect("file-capsule");
+            let [btn_left, btn_top, btn_w, btn_h] = rect("file-info");
+            let [pill_left, pill_top, pill_width, pill_height] = rect("file-capsule");
             assert!((2. * pill_left + pill_width - w).abs() < 1.);
-            assert!((left - pill_left).abs() < 1.);
-            assert!((arrow + side - pill_left - pill_width).abs() < 1.);
-            assert!((0.0..=2.).contains(&(arrow - left - width)));
-            assert!((arrow_top - top).abs() < 1.);
-            assert_eq!((arrow_h, height), (pill_height, pill_height));
-            assert!(side >= height);
+            assert!((btn_left - pill_left).abs() < 1.);
+            assert!((btn_top - pill_top).abs() < 1.);
+            assert!((btn_w - pill_width).abs() < 1. && (btn_h - pill_height).abs() < 1.);
             assert_eq!(
                 labels
                     .iter()
@@ -1797,9 +2204,15 @@ mod tests {
             rt.pointer_move(x, y);
             rt.frame(0.1);
             rt.frame(0.5);
-            tap(&mut rt, "file-info");
+            // Clicking anywhere on the unified capsule (even near its left edge) opens info-window.
+            rt.pointer_down(pill_left + 14., pill_top + pill_height * 0.5);
+            rt.pointer_up(pill_left + 14., pill_top + pill_height * 0.5);
             rt.frame(0.5);
             assert!(rt.find("info-window").is_some());
+            assert!(
+                rt.find("open").is_none(),
+                "info window must no longer show the folder/open-file button"
+            );
             let elements = rt.elements();
             let card = elements
                 .iter()
@@ -1834,19 +2247,82 @@ mod tests {
             rt.pointer_move(sx, sy);
             rt.frame(0.12);
             assert!(rt.find("info-window").is_some() && rt.find("preview").is_none());
-            tap(&mut rt, "open");
-            assert!(rt.file_dialog().is_some() && rt.state.panel.is_none());
-            rt.resolve_file_dialog(None).unwrap();
-            rt.frame(0.5);
-            assert_eq!(rt.state.name(), "video.mkv");
             tap(&mut rt, "file-info");
             rt.frame(0.5);
-            tap(&mut rt, "open");
-            rt.state.ready = true;
-            rt.resolve_file_dialog(Some("下一段.mp4".into())).unwrap();
-            rt.frame(0.2);
-            assert_eq!(rt.state.name(), "下一段.mp4");
-            assert_eq!(rt.state.media.phase, ktp_core::Phase::Opening);
+            assert!(rt.find("info-window").is_none());
+        }
+    }
+
+    #[test]
+    fn popup_glass_samples_the_window_throughout_its_fade() {
+        fn check_entrance(rt: &mut Runtime<Player>, key: &str) {
+            let mut saw_fade = false;
+            for _ in 0..8 {
+                rt.frame(1. / 60.);
+                let alpha = window_glass(rt, key)
+                    .unwrap_or_else(|| panic!("{key} lost its window backdrop during entry"));
+                saw_fade |= alpha > 0. && alpha < 1.;
+            }
+            assert!(saw_fade, "{key} must apply its own fade");
+            rt.frame(0.6);
+            assert!(window_glass(rt, key).is_some_and(|a| a >= 0.999), "{key}");
+        }
+
+        let size = (992., 558.);
+        let mut home = window(Player::new(None), size);
+        home.update(|s, tx| s.open_settings(crate::SettingsTab::Appearance, tx));
+        check_entrance(&mut home, "settings-dialog");
+        home.update(|s, tx| {
+            s.settings_ui.open_dropdown = Some("text-scale");
+            tx.animated();
+        });
+        check_entrance(&mut home, "text-scale-menu");
+        home.update(|s, tx| s.appearance(false, tx));
+        home.frame(0.5);
+        let rect = |rt: &Runtime<Player>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+        };
+        let mut height = rect(&home, "home-omnibox-glass")[3];
+        home.update(|s, tx| s.toggle_home_drawer(crate::HomeDrawer::Recent, tx));
+        for _ in 0..8 {
+            home.frame(1. / 60.);
+            let glass = rect(&home, "home-omnibox-glass");
+            let bar = rect(&home, "home-search-box");
+            let panel = rect(&home, "home-drawer-card");
+            assert!((bar[1] + bar[3] - panel[1]).abs() <= 1.);
+            assert_eq!(glass, rect(&home, "home-omnibox-clip"));
+            assert!(window_glass(&home, "home-omnibox-glass").is_some_and(|a| a >= 0.999));
+            assert!(glass[3] >= height);
+            height = glass[3];
+        }
+        home.frame(0.6);
+        assert!(height < rect(&home, "home-omnibox-glass")[3]);
+
+        let mut video = fixture(size);
+        video.update(|s, tx| s.toggle_sidebar_pinned(tx));
+        check_entrance(&mut video, "left-sidebar");
+        video.update(|s, tx| s.open_omni_overlay(tx));
+        check_entrance(&mut video, "home-omnibox-glass");
+        video.update(|s, tx| s.close_omni_overlay(tx));
+        video.frame(0.5);
+        video.update(|s, tx| s.open_settings(crate::SettingsTab::Appearance, tx));
+        check_entrance(&mut video, "settings-dialog");
+        video.update(|s, tx| s.appearance(false, tx));
+        video.frame(0.04);
+        assert!(window_glass(&video, "settings-dialog").is_some_and(|a| a > 0. && a < 1.));
+    }
+
+    #[test]
+    fn background_playback_returns_to_an_opaque_home_on_the_first_frame() {
+        let mut rt = fixture((992., 558.));
+        rt.update(|s, tx| s.home(tx));
+        rt.frame(1. / 60.);
+        assert!(rt.state.has_background_playback());
+        assert!(rt.find("screen").is_none());
+        let nodes = rt.elements();
+        for key in ["home-page", "home-flow-backdrop"] {
+            let node = nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            assert_eq!(node.opacity * node.layer_opacity, 1., "{key}");
         }
     }
 
@@ -1877,24 +2353,26 @@ mod tests {
             );
             rt.frame(0.1);
             assert_eq!(volume, rt.state.media.volume);
-            assert!(rt.state.preferences);
+            assert!(rt.state.settings_ui.is_open());
             rt.key(Key::Command('f').into());
             rt.frame(0.1);
             rt.key(Key::Text("音量".into()).into());
             rt.frame(0.1);
-            assert_eq!(rt.state.settings_search.text, "音量");
+            assert_eq!(rt.state.settings_ui.search.text, "音量");
             rt.key(Key::Escape.into());
             rt.frame(0.2);
-            assert!(rt.state.preferences && rt.state.settings_search.text.is_empty());
+            assert!(
+                rt.state.settings_ui.is_open() && rt.state.settings_ui.search.text.is_empty()
+            );
             tap(&mut rt, "dismiss-settings");
             rt.frame(0.3);
-            assert!(!rt.state.preferences && rt.state.media.playing());
+            assert!(!rt.state.settings_ui.is_open() && rt.state.media.playing());
             rt.key(Key::Function(2).into());
             rt.frame(0.4);
             rt.pointer_down(left * 0.5, h * 0.5);
             rt.pointer_up(left * 0.5, h * 0.5);
             rt.frame(0.4);
-            assert!(!rt.state.preferences && rt.state.controls.visible());
+            assert!(!rt.state.settings_ui.is_open() && rt.state.controls.visible());
             assert!(rt.find("screen").is_some() && rt.find("dock").is_some());
             assert!(rt.state.media.playing());
         }
@@ -1905,19 +2383,44 @@ mod tests {
         let mut rt = window(Player::new(None), (992., 558.));
         tap(&mut rt, "settings");
         rt.frame(0.5);
-        assert!(rt.find("settings-page").is_some() && rt.find("settings-search").is_some());
-        assert!(rt.find("home-page").is_none() && rt.find("dock").is_none());
+        assert!(
+            rt.find("settings-dialog").is_some()
+                && window_glass(&rt, "settings-dialog").is_some()
+                && rt.find("settings-page").is_some()
+                && rt.find("settings-search").is_some()
+        );
+        // Home remains mounted beneath the floating Liquid Glass modal; clicking the scrim dismisses it.
+        assert!(rt.find("home-page").is_some() && rt.find("dock").is_none());
+        let modal_rect = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings-dialog"))
+            .unwrap()
+            .rect;
+        assert!(
+            modal_rect[0] > 0.
+                && modal_rect[1] > 0.
+                && modal_rect[0] + modal_rect[2] < 992.
+                && modal_rect[1] + modal_rect[3] < 558.
+        );
+        rt.pointer_down(modal_rect[0] * 0.5, 280.);
+        rt.pointer_up(modal_rect[0] * 0.5, 280.);
+        rt.frame(0.35);
+        assert!(!rt.state.settings_ui.is_open() && rt.find("settings-dialog").is_none());
 
-        // Island tab: auto-hide delay uses a native dropdown (Esc closes menu without leaving Settings).
-        tap(&mut rt, "tab-island");
+        // Re-open via F2 and verify Ctrl+1..6 tab shortcuts and Island dropdown Esc layering.
+        rt.key(Key::Function(2).into());
+        rt.frame(0.4);
+        rt.key(Key::Command('2').into());
         rt.frame(0.2);
+        assert_eq!(rt.state.settings_ui.tab, crate::SettingsTab::Island);
         assert!(rt.find("delay-dropdown").is_some());
         tap(&mut rt, "delay-dropdown");
         rt.frame(0.15);
         assert!(rt.find("delay-menu").is_some());
         rt.key(Key::Escape.into());
         rt.frame(0.15);
-        assert!(rt.state.preferences && rt.find("delay-menu").is_none());
+        assert!(rt.state.settings_ui.is_open() && rt.find("delay-menu").is_none());
         tap(&mut rt, "delay-dropdown");
         rt.frame(0.15);
         tap(&mut rt, "delay-3");
@@ -1976,7 +2479,7 @@ mod tests {
         tap(&mut rt, "settings-search");
         rt.key(Key::Text("外观".into()).into());
         rt.frame(0.15);
-        assert_eq!(rt.state.settings_search.text, "外观");
+        assert_eq!(rt.state.settings_ui.search.text, "外观");
         assert!(rt.find("settings-search-sidebar").is_some());
         assert!(rt.find("tab-appearance").is_none());
         // All 4 Appearance sub-items (窗口主题, 强调色, 透明材质, 界面动效) appear directly in the sidebar.
@@ -1988,16 +2491,16 @@ mod tests {
         }
         tap(&mut rt, "search-nav-2");
         rt.frame(0.15);
-        assert_eq!(rt.state.settings_focus, Some(2));
+        assert_eq!(rt.state.settings_ui.focused_item, Some(2));
         assert!(rt.find("search-focus-2").is_some() && rt.find("glass").is_some());
         tap(&mut rt, "show-all-search-results");
         rt.frame(0.15);
-        assert!(rt.state.settings_focus.is_none() && rt.find("search-results").is_some());
+        assert!(rt.state.settings_ui.focused_item.is_none() && rt.find("search-results").is_some());
         rt.key(Key::Escape.into());
         rt.frame(0.15);
         assert!(
-            rt.state.preferences
-                && rt.state.settings_search.text.is_empty()
+            rt.state.settings_ui.is_open()
+                && rt.state.settings_ui.search.text.is_empty()
                 && rt.find("tab-appearance").is_some()
         );
 
@@ -2036,7 +2539,7 @@ mod tests {
         assert!((126..=129).contains(&(rt.state.settings.custom >> 16)));
         rt.key(Key::Escape.into());
         rt.frame(0.2);
-        assert!(!rt.state.preferences);
+        assert!(!rt.state.settings_ui.is_open());
         assert!(rt.find("home-page").is_some());
     }
 
@@ -2115,13 +2618,13 @@ mod tests {
         let speed_text = texts(&rt);
         assert!(
             rt.find("live-speed").is_none()
-                && rt.find("filename").is_some()
+                && rt.find("file-info").is_some()
                 && speed_text.contains("1.25×"),
             "{speed_text}"
         );
         tap(&mut rt, "settings");
         rt.frame(0.2);
-        assert!(rt.state.preferences && rt.find("settings-dialog").is_some());
+        assert!(rt.state.settings_ui.is_open() && rt.find("settings-dialog").is_some());
         assert!(rt.find("screen").is_some() && rt.find("dock").is_none());
         tap(&mut rt, "tab-island");
         rt.frame(0.2);
@@ -2131,7 +2634,7 @@ mod tests {
         assert!(!rt.state.settings.volume_compact);
         rt.key(Key::Escape.into());
         rt.frame(0.45);
-        assert!(!rt.state.preferences && rt.state.island.expanded);
+        assert!(!rt.state.settings_ui.is_open() && rt.state.island.expanded);
         assert!(
             rt.find("volume").is_some()
                 && rt.find("dock-vol-fill").is_some()
@@ -2264,6 +2767,8 @@ mod tests {
             s.library.record_recent(&clip, 0., 60.);
         });
         rt.frame(0.1);
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.2);
         tap(&mut rt, "recent-0");
         assert!(
             rt.state.media.file.is_some() && !rt.state.island.expanded,
@@ -2472,10 +2977,10 @@ mod tests {
     }
     #[test]
     fn sliding_hover_plate_glides_across_row_and_column_button_groups() {
-        // Horizontal row with mixed widths: chapters (36) -> speed (50) -> subs (36)
+        // Horizontal row with mixed widths: dock-search (36) -> speed (50) -> subs (36)
         let mut rt = fixture((992., 558.));
         rt.frame(0.3);
-        let (cx, cy) = rt.find("chapters").unwrap();
+        let (cx, cy) = rt.find("dock-search").unwrap();
         let (sx, sy) = rt.find("speed").unwrap();
         let (tx, ty) = rt.find("subs").unwrap();
         let plate_rect = |rt: &Runtime<Player>, key: &str| {
@@ -2633,19 +3138,21 @@ mod tests {
         std::fs::write(&clip_b, b"bbbbbbbb").unwrap();
 
         let mut rt = window(Player::new(None), (992., 558.));
-        assert!(rt.find("home-empty").is_some());
+        assert!(rt.find("home-hero-header").is_some());
         // Window caption trio has no sliding hover plate.
         let (mx, my) = rt.find("min").unwrap();
         rt.pointer_move(mx, my);
         rt.frame(0.1);
         assert!(rt.find("header-win-hover").is_none());
 
-        // Seed recent history and verify centered list renders rows + sliding vertical hover plate.
+        // Seed recent history, open the Recent drawer, and verify sliding vertical hover plate.
         rt.update(|s, _| {
             s.library.record_recent(&clip_a, 12., 120.);
             s.library.record_recent(&clip_b, 45., 300.);
         });
         rt.frame(0.1);
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.3);
         assert!(rt.find("recent-0").is_some() && rt.find("recent-1").is_some());
         let (r0x, r0y) = rt.find("recent-0").unwrap();
         let (r1x, r1y) = rt.find("recent-1").unwrap();
@@ -2674,8 +3181,13 @@ mod tests {
             .rect;
         assert!(at_r0[1] < mid[1] && mid[1] < at_r1[1]);
 
-        // Clicking the initial "播放列表" tab opens the Create Playlist modal.
-        tap(&mut rt, "add-playlist");
+        // Pin "+ 新建" and click it inside the Home search bar to open the Create Playlist drawer.
+        rt.update(|s, tx| {
+            s.settings.home_pinned_actions.new_playlist = true;
+            tx.animated();
+        });
+        rt.frame(0.2);
+        tap(&mut rt, "welcome-new-playlist");
         rt.frame(0.3);
         assert!(rt.find("playlist-modal").is_some());
         tap(&mut rt, "playlist-name-input");
@@ -2696,7 +3208,7 @@ mod tests {
         tap(&mut rt, "playlist-add-url");
         rt.frame(0.2);
         assert!(rt.find("draft-file-0").is_some());
-        // Confirm creation -> modal closes and playlist becomes active with stream + folder items.
+        // Confirm creation -> modal closes and Playlist drawer opens with stream + folder items.
         tap(&mut rt, "confirm-playlist-modal");
         rt.frame(0.3);
         assert!(rt.find("playlist-modal").is_none());
@@ -2707,7 +3219,7 @@ mod tests {
                 && rt.find("playlist-item-1").is_some()
                 && rt.find("playlist-item-2").is_some()
         );
-        // Footer offers "管理来源" to edit the active playlist.
+        // Drawer header offers "管理来源" to edit the active playlist.
         tap(&mut rt, "edit-playlist");
         rt.frame(0.3);
         assert!(
@@ -2742,25 +3254,29 @@ mod tests {
         rt.frame(0.4);
         assert!(rt.find("playlist-item-2").is_some());
 
+        // Giant Omnibox Search Everything matches across ALL playlists & media simultaneously!
         tap(&mut rt, "home-search");
         rt.key(Key::Text("DEMO .mkv".into()).into());
         rt.frame(0.2);
-        assert!(rt.find("playlist-item-2").is_some());
-        assert!(rt.find("playlist-item-0").is_none() && rt.find("playlist-item-1").is_none());
+        assert!(rt.find("home-omni-results").is_some() && rt.find("omni-hit-0").is_some());
         tap(&mut rt, "clear-home-search");
+        rt.frame(0.2);
         assert!(rt.find("playlist-item-0").is_some());
-        rt.key(Key::Text("Intro".into()).into());
-        rt.frame(0.1);
-        assert!(rt.find("playlist-item-0").is_none());
 
-        // Switching back to the left "最近播放" tab works cleanly while the playlist tab remembers its selection.
+        // Switching to the Recent drawer works cleanly while the playlist selection is remembered.
+        tap(&mut rt, "source-picker");
+        rt.frame(0.2);
         tap(&mut rt, "tab-recent");
         rt.frame(0.2);
         assert!(rt.find("recent-0").is_some());
         assert_eq!(rt.state.library.selected_playlist_index(), Some(0));
         assert!(rt.state.home_search.text.is_empty());
 
-        // Clicking the playlist tab caret opens the dropdown and supports switching & deleting.
+        // Re-opening Playlist drawer & switcher dropdown supports switching & deleting.
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.2);
+        tap(&mut rt, "source-picker");
+        rt.frame(0.2);
         tap(&mut rt, "source-caret");
         rt.frame(0.2);
         assert!(rt.find("source-dropdown").is_some() && rt.find("source-playlist-0").is_some());
@@ -2768,8 +3284,7 @@ mod tests {
         rt.frame(0.2);
         assert!(rt.find("source-dropdown").is_none() && rt.find("playlist-item-0").is_some());
 
-        // Clicking the already-active playlist tab opens the dropdown too, allowing removal.
-        tap(&mut rt, "source-picker");
+        tap(&mut rt, "source-caret");
         rt.frame(0.2);
         tap(&mut rt, "remove-playlist-1");
         rt.frame(0.3);
@@ -2802,7 +3317,7 @@ mod tests {
             rt.set_full_screen(w > 1500.);
             rt.update(|s, _| s.settings.motion = w != 628.);
             rt.frame(0.5);
-            let (x, y) = rt.find("filename").unwrap();
+            let (x, y) = rt.find("file-info").unwrap();
             for (order, glyph) in [
                 (PlayOrder::LoopAll, "order-loop-all"),
                 (PlayOrder::LoopOne, "order-loop-one"),
@@ -2812,7 +3327,7 @@ mod tests {
                 tap(&mut rt, "play-order");
                 rt.frame(0.23);
                 assert_eq!(rt.state.settings.play_order, order, "width {w}");
-                assert!(rt.find("filename").is_none() && rt.find("seek").is_some());
+                assert!(rt.find("file-info").is_none() && rt.find("seek").is_some());
                 let (cx, cy) = rt.find("live-order").unwrap();
                 assert!((cx - w * 0.5).abs() < 1. && (cy - y).abs() < 1.);
                 let els = rt.elements();
@@ -2829,7 +3344,7 @@ mod tests {
             }
             rt.frame(1.3);
             assert!(rt.find("live-order").is_none() && rt.find("file-info").is_some());
-            assert!((rt.find("filename").unwrap().0 - x).abs() < 1.);
+            assert!((rt.find("file-info").unwrap().0 - x).abs() < 1.);
             let (sx, sy) = rt.find("seek").unwrap();
             rt.pointer_move(sx, sy);
             rt.frame(0.2);
@@ -2901,7 +3416,7 @@ mod tests {
         rt.frame(0.1);
         tap(&mut rt, "play-order");
         assert_eq!(rt.state.settings.play_order, PlayOrder::LoopAll);
-        assert!(rt.find("live-order").is_some() && rt.find("filename").is_none());
+        assert!(rt.find("live-order").is_some() && rt.find("file-info").is_none());
         // On collapsed mini island, L key shows the animated live-order island pill.
         rt.pointer_move(496., 220.);
         rt.frame(0.1);
@@ -2956,6 +3471,144 @@ mod tests {
     }
 
     #[test]
+    fn pip_volume_uses_the_entire_island_and_releases_controls_after_hover() {
+        for (size, compact) in [((420., 236.), true), ((256., 144.), false)] {
+            let mut rt = fixture(size);
+            rt.update(|s, tx| {
+                s.settings.volume_compact = compact;
+                s.enter_mini(tx);
+                s.expand(tx);
+                s.toast = None;
+            });
+            rt.frame(0.5);
+            let play = rt.find("pip-play").unwrap();
+            let (x, y) = rt.find("pip-mute").unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(0.06);
+            assert!(rt.find("pip-volume-fill").is_some() && rt.find("pip-controls").is_none());
+            rt.frame(0.35);
+            assert_eq!(rt.find("pip-mute").unwrap(), (x, y));
+            tap(&mut rt, "pip-mute");
+            assert!(rt.state.media.muted);
+            let (mid, y) = rt.find("pip-volume").unwrap();
+            assert_eq!((mid, y), play);
+            rt.pointer_down(x, y);
+            rt.pointer_move(mid, y);
+            rt.frame(0.1);
+            assert!(rt.state.adjusting_volume);
+            rt.pointer_up(mid, y);
+            rt.frame(0.1);
+            assert!(!rt.state.media.muted && (rt.state.media.volume - 50.).abs() < 2.);
+            rt.pointer_move(mid, y);
+            rt.frame(1.4);
+            assert!(rt.find("pip-volume").is_some());
+            rt.pointer_down(mid, y);
+            rt.frame(0.1);
+            assert!(rt.state.adjusting_volume && !rt.state.media.muted);
+            assert!((rt.state.media.volume - 50.).abs() < 2.);
+            rt.pointer_move(mid + 120., y);
+            rt.frame(0.5);
+            assert_eq!(rt.state.media.volume, 100.);
+            assert!(rt.find("pip-volume").is_some());
+            rt.pointer_up(mid, y);
+            rt.frame(0.1);
+            assert!(!rt.state.adjusting_volume);
+            let before = rt.state.media.volume;
+            rt.wheel_event(rune::WheelEvent::new(0., 48.).at(mid, y).notch(true));
+            rt.frame(0.1);
+            assert!(rt.state.media.volume > before);
+            assert!(rt.find("pip-volume").is_some());
+            rt.pointer_move(mid, y - 26.);
+            rt.frame(0.6);
+            rt.frame(0.3);
+            assert!(rt.find("pip-volume").is_none());
+            assert!(rt.find("pip-controls").is_some() && rt.find("pip-order").is_some());
+        }
+    }
+
+    #[test]
+    fn failed_mini_queue_item_restores_home_on_eof_and_manual_skip() {
+        for (current, broken) in [("film.mp4", "bad.mp3"), ("song.flac", "bad.mp4")] {
+            for automatic in [true, false] {
+                let mut rt = fixture((992., 558.));
+                rt.update(|s, tx| {
+                    s.ready = true;
+                    s.settings.play_order = crate::PlayOrder::Sequential;
+                    s.settings.online_lyrics = false;
+                    s.media.file = Some(std::path::Path::new(current).into());
+                    s.queue.items = vec![current.into(), broken.into()];
+                    s.enter_mini(tx);
+                });
+                rt.frame(0.4);
+                let mode = rt.state.mini_mode;
+                assert!(rt.state.is_mini());
+                rt.update(|s, tx| {
+                    if automatic {
+                        let mut ended = s.media.clone();
+                        ended.phase = ktp_core::Phase::Ended;
+                        s.update_playback(ended, tx);
+                    } else {
+                        s.next_video(tx);
+                    }
+                    assert_eq!(s.media.phase, ktp_core::Phase::Opening);
+                    assert_eq!(s.mini_mode, mode);
+                    assert_eq!(s.queue.index, 1);
+                    s.update_playback(ktp_core::Snapshot {
+                        phase: ktp_core::Phase::Failed("invalid stream".into()),
+                        ..Default::default()
+                    }, tx);
+                });
+                rt.frame(0.1);
+                let s = &rt.state;
+                assert!(s.showing_home() && s.media.file.is_none() && s.error.is_some());
+                assert!(!s.is_mini() && !s.pip && !s.main_window_mini_shaped);
+                assert!(s.pip_restore.is_none());
+                assert!(rt.find("home-search-box").is_some() && rt.find("screen").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn pip_controls_land_inside_the_first_resized_frame() {
+        let mut rt = fixture((992., 558.));
+        rt.update(|s, tx| {
+            s.settings.motion = true;
+            s.enter_mini(tx);
+        });
+        rt.frame(0.016);
+        rt.set_viewport((420., 236.), 1.);
+        rt.frame(0.016);
+        let (x, y) = rt.find("pip-island-surface").unwrap();
+        assert!((x - 210.).abs() < 1. && (200.0..215.0).contains(&y), "island at {x}, {y}");
+        let (x, y) = rt.find("pip-close").unwrap();
+        assert!(x > 370. && x < 420. && y < 40.);
+    }
+
+    #[test]
+    fn pip_can_return_home_or_go_fullscreen_immediately_with_motion_enabled() {
+        let mut rt = fixture((992., 558.));
+        rt.update(|s, tx| {
+            s.settings.motion = true;
+            s.enter_mini(tx);
+            assert!(s.pip);
+            s.queue.items = vec!["video.mkv".into(), "archive.zip".into()];
+            s.open_queue_index(1, None, tx);
+        });
+        assert!(rt.state.showing_home() && rt.state.error.is_some());
+        assert!(!rt.state.is_mini() && rt.state.pip_restore.is_none());
+
+        let mut rt = fixture((992., 558.));
+        rt.update(|s, tx| {
+            s.settings.motion = true;
+            s.enter_mini(tx);
+        });
+        rt.key(Key::Text("f".into()).into());
+        rt.frame(0.01);
+        assert!(!rt.state.is_mini() && rt.state.pip_restore.is_none());
+        assert!(rt.take_full_screen_request().is_some());
+    }
+
+    #[test]
     fn picture_in_picture_lives_in_titlebar_and_uses_island_centric_controls() {
         let mut rt = fixture((992., 558.));
         rt.state.media.video = Some(ktp_core::VideoInfo {
@@ -2982,23 +3635,23 @@ mod tests {
                 && rt.find("dock").is_none()
                 && rt.find("titlebar").is_none()
         );
-        // After the brief entrance toast expires, the collapsed PiP Mini Island shows filename + progress ring.
+        // The resting PiP island keeps the file name and elapsed time.
         rt.frame(1.1);
         assert!(
             rt.find("pip-mini").is_some()
                 && rt.find("pip-mini-name").is_some()
-                && rt.find("pip-mini-progress").is_some()
+                && rt.find("pip-mini-time").is_some()
+                && rt.find("pip-mini-progress").is_none()
                 && rt.find("live-pip").is_none()
         );
-        // Clicking the PiP Mini Island splits into the single-row 34pt active center island
-        // flanked by left & right satellite capsules, plus a flush bottom-edge scrub line.
+        // One transport row below the video, window controls at the top right.
         tap(&mut rt, "pip-island-surface");
         rt.frame(0.3);
         assert!(
             rt.state.island.expanded
                 && rt.find("pip-expanded").is_some()
-                && rt.find("pip-sat-left").is_some()
-                && rt.find("pip-sat-right").is_some()
+                && rt.find("pip-sat-left").is_none()
+                && rt.find("pip-sat-right").is_none()
                 && rt.find("pip-seek").is_some()
                 && rt.find("pip-mute").is_some()
                 && rt.find("pip-order").is_some()
@@ -3008,20 +3661,29 @@ mod tests {
                 && rt.find("pip-exit").is_some()
                 && rt.find("pip-close").is_some()
         );
-        // Live telemetry (e.g. jump) morphs the center island in-place (retracting satellites),
-        // while PlayOrder updates inside the left satellite without hijacking the island.
+        let exit = rt.find("pip-exit").unwrap();
+        let close = rt.find("pip-close").unwrap();
+        assert!(exit.0 < close.0 && exit.1 < 40. && close.1 < 40.);
+        let buttons = ["pip-mute", "pip-prev", "pip-play", "pip-next", "pip-order"]
+            .map(|key| rt.find(key).unwrap());
+        assert!(buttons.windows(2).all(|pair| pair[0].0 < pair[1].0
+            && (pair[0].1 - pair[1].1).abs() <= 1.));
+        // Jump feedback can borrow the island. Order and volume keep their targets.
         rt.key(Key::Right.into());
         rt.frame(0.1);
         assert!(
             rt.find("pip-live-island").is_some()
                 && rt.find("live-jump").is_some()
-                && rt.find("pip-sat-left").is_none()
+                && rt.find("pip-controls").is_none()
         );
         rt.frame(1.1);
-        assert!(rt.find("pip-sat-left").is_some() && rt.find("pip-live-island").is_none());
+        assert!(rt.find("pip-controls").is_some() && rt.find("pip-live-island").is_none());
+        rt.frame(0.3);
+        let order = rt.state.settings.play_order;
         tap(&mut rt, "pip-order");
         rt.frame(0.1);
-        assert!(rt.find("pip-live-island").is_none() && rt.find("pip-sat-left").is_some());
+        assert_ne!(rt.state.settings.play_order, order);
+        assert!(rt.find("pip-live-island").is_none() && rt.find("pip-controls").is_some());
 
         // Exiting via pip-exit returns cleanly to normal player chrome.
         tap(&mut rt, "pip-exit");
@@ -3054,51 +3716,265 @@ mod tests {
         });
         rt.frame(0.2);
 
-        // Queue/Chapters flyout replaces "打开其他视频…" with "切换播放列表…".
-        tap(&mut rt, "chapters");
-        rt.frame(0.2);
-        assert!(rt.find("switch-playlist").is_some() && rt.find("browse").is_none());
-
-        tap(&mut rt, "switch-playlist");
-        rt.frame(0.25);
-        assert!(
-            rt.state.playlist_picker
-                && rt.find("playlist-picker").is_some()
-                && rt.find("playlist-picker-scrim").is_some()
-                && rt.find("titlebar").is_none()
-                && rt.find("dock").is_none()
-                && rt.state.media.loaded()
-        );
-        // No KTP corner badge inside the in-player playlist picker.
-        assert!(
-            !rt.elements()
+        let rect_of = |rt: &Runtime<Player>, key: &str| {
+            rt.elements()
                 .iter()
-                .any(|e| e.text.as_deref() == Some("KTP"))
-        );
-        // Two top tabs inside the picker are also strictly 50/50 split.
-        let elements = rt.elements();
-        let rect = |k: &str| {
-            elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some(k))
-                .unwrap()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
                 .rect
         };
-        assert!((rect("tab-recent")[2] - rect("playlist-tab")[2]).abs() <= 1.0);
 
-        // Esc dismisses the picker without interrupting playback.
+        // 1. Clicking top-left `chapters` opens the minimalist full-height Liquid Glass left
+        //    sidebar in Pinned mode AND keeps/expands the bottom dock simultaneously!
+        rt.update(|s, _| {
+            s.island.expanded = false;
+            s.queue.items = vec![clip_a.clone(), clip_b.clone()];
+            s.queue.label = Some("最近播放".into());
+        });
+        rt.frame(0.15);
+        tap(&mut rt, "chapters");
+        rt.frame(0.45);
+        assert!(
+            rt.state.sidebar_open()
+                && rt.state.sidebar.mode == crate::ui::SidebarMode::Pinned
+                && rt.state.island.expanded
+                && rt.find("left-sidebar").is_some()
+                && window_glass(&rt, "left-sidebar").is_some()
+                && rt.find("left-sidebar-peek-handle").is_none()
+                && rt.find("sidebar-search").is_some()
+                && rt.find("sidebar-source-trigger").is_some()
+                && rt.find("sidebar-close").is_none()
+                && rt.find("queue-order").is_none()
+                && rt.find("switch-playlist").is_none()
+                && rt.find("browse").is_none()
+        );
+        // Search box sits above the single playlist switcher pill.
+        let search_r = rect_of(&rt, "sidebar-search-box");
+        let trigger_r = rect_of(&rt, "sidebar-source-trigger");
+        assert!(
+            search_r[1] + search_r[3] <= trigger_r[1] + 2.,
+            "sidebar search ({search_r:?}) must sit above playlist switcher ({trigger_r:?})"
+        );
+        // Full-height sidebar fills below the top bar to the bottom, and the bottom dock yields rightward!
+        // While the sidebar is open, the resting title capsule above the dock stays hidden; ONLY
+        // transient play-order, jump, and speed live pills appear above the progress bar!
+        let side_r = rect_of(&rt, "left-sidebar");
+        let dock_r = rect_of(&rt, "dock");
+        assert!(
+            side_r[1] <= 56. && side_r[1] + side_r[3] >= 558. - 20.,
+            "left sidebar must fill full height below top bar: {side_r:?}"
+        );
+        assert!(
+            dock_r[0] >= side_r[0] + side_r[2],
+            "bottom dock ({dock_r:?}) must yield rightward clear of full-height sidebar ({side_r:?})"
+        );
+        assert!(
+            rt.find("file-info").is_none() && rt.find("file-capsule").is_none(),
+            "resting title pill above dock must stay hidden while left sidebar is open"
+        );
+        rt.key(Key::Text("l".into()).into());
+        rt.frame(0.15);
+        assert!(
+            rt.state.sidebar_open() && rt.find("live-order").is_some(),
+            "play-order live pill should appear above dock while sidebar stays open"
+        );
+        rt.key(Key::Right.into());
+        rt.frame(0.15);
+        assert!(
+            rt.state.sidebar_open() && rt.find("live-jump").is_some(),
+            "jump live pill should appear above dock while sidebar stays open"
+        );
+        rt.key(Key::Text("]".into()).into());
+        rt.frame(0.15);
+        assert!(
+            rt.state.sidebar_open() && rt.find("live-speed").is_some(),
+            "speed live pill should appear above dock while sidebar stays open"
+        );
+        rt.frame(1.4);
+        assert!(
+            rt.find("file-info").is_none() && rt.find("file-capsule").is_none(),
+            "after live feedback expires, resting title pill must stay hidden while sidebar is open"
+        );
+
+        // Clicking `sidebar-source-trigger` unfolds the Search-Everything-style dropdown inside
+        // the sidebar with deduplicated "最近播放" (never duplicated!) and live dock.
+        tap(&mut rt, "sidebar-source-trigger");
+        rt.frame(0.25);
+        assert!(
+            rt.state.sidebar.switcher_open
+                && rt.find("sidebar-source-dropdown").is_some()
+                && rt.find("sidebar-src-playlist-0").is_some()
+                && rt.find("playlist-picker-scrim").is_none()
+                && rt.find("dock").is_some()
+                && rt.state.media.loaded()
+        );
+        let recent_entries = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("sidebar-src-queue") || e.key.as_deref() == Some("sidebar-src-recent"))
+            .count();
+        assert_eq!(
+            recent_entries, 1,
+            "最近播放 must be deduplicated when active queue is already 最近播放"
+        );
+
+        // Clicking "+ 新建播放列表…" reuses the Search Everything unfolding Liquid Glass drawer
+        // (`omni-overlay-scrim` + `home-drawer-card` + Cancel/Create buttons) — NEVER the old modal!
+        tap(&mut rt, "sidebar-add-playlist");
+        rt.frame(0.3);
+        assert!(
+            rt.state.omni_overlay
+                && rt.find("omni-overlay-scrim").is_some()
+                && rt.find("home-search-box").is_some()
+                && rt.find("home-drawer-card").is_some()
+                && rt.find("playlist-modal").is_some()
+                && rt.find("cancel-playlist-modal").is_some()
+                && rt.find("confirm-playlist-modal").is_some()
+                && rt.find("playlist-modal-scrim").is_none()
+        );
         rt.key(Key::Escape.into());
         rt.frame(0.2);
-        assert!(!rt.state.playlist_picker && rt.state.media.loaded() && rt.find("dock").is_some());
+        assert!(
+            !rt.state.omni_overlay
+                && rt.state.playlist_modal.is_none()
+                && rt.find("home-drawer-card").is_none()
+        );
 
-        // Re-opening and clicking a playlist item switches playback and closes the picker.
+        // First Esc closes the unfolding dropdown; second Esc closes the sidebar cleanly.
         tap(&mut rt, "chapters");
         rt.frame(0.2);
-        tap(&mut rt, "switch-playlist");
+        tap(&mut rt, "sidebar-source-trigger");
+        rt.frame(0.2);
+        rt.key(Key::Escape.into());
+        rt.frame(0.2);
+        assert!(!rt.state.sidebar.switcher_open && rt.state.sidebar_open());
+        rt.key(Key::Escape.into());
+        rt.frame(0.2);
+        assert!(!rt.state.sidebar_open() && rt.find("left-sidebar").is_none());
+
+        // 2. Hovering near the left edge opens the sidebar in `EdgePeek` mode (distinct magnetic
+        //    animation + left grip handle), expands the bottom dock, and auto-collapses after leaving!
+        rt.pointer_move(6., 240.);
+        rt.frame(0.2);
+        assert!(
+            rt.state.sidebar.mode == crate::ui::SidebarMode::EdgePeek
+                && rt.state.island.expanded
+                && rt.find("left-sidebar").is_some()
+                && rt.find("left-sidebar-peek-handle").is_some()
+        );
+        rt.pointer_move(560., 240.);
+        rt.frame(0.05);
+        rt.frame(0.35);
+        assert!(
+            !rt.state.sidebar_open() && rt.find("left-sidebar").is_none(),
+            "EdgePeek sidebar should auto-collapse after grace delay"
+        );
+
+        // 3. Open sidebar, switch to custom playlist via unfolding dropdown, filter via built-in
+        //    search box, and click matching item to switch playback!
+        tap(&mut rt, "chapters");
+        rt.frame(0.2);
+        tap(&mut rt, "sidebar-source-trigger");
         rt.frame(0.25);
+        tap(&mut rt, "sidebar-src-playlist-0");
+        rt.frame(0.2);
+        assert!(rt.find("playlist-item-0").is_some() && rt.find("playlist-item-1").is_some());
+        tap(&mut rt, "sidebar-search");
+        rt.key(Key::Text("Beta".into()).into());
+        rt.frame(0.2);
+        assert!(rt.find("playlist-item-0").is_none() && rt.find("playlist-item-1").is_some());
         tap(&mut rt, "playlist-item-1");
         rt.frame(0.2);
-        assert!(!rt.state.playlist_picker && rt.state.name() == "02_Beta.mkv");
+        assert_eq!(rt.state.name(), "02_Beta.mkv");
+
+        // 4. Multi-breakpoint responsive adaptive layout:
+        //    - SideSplit (640x420, 1280x720, 1920x1080): full-height sidebar on left, dock & music
+        //      stage yield rightward with zero overlap, and width scales up smoothly on wide screens.
+        for (mw, mh) in [(640., 420.), (1280., 720.), (1920., 1080.)] {
+            let mut music_rt = music_window((mw, mh), "[00:05.00]江南\n");
+            music_rt.frame(0.3);
+            let x_closed = rect_of(&music_rt, "music-stage")[0];
+            tap(&mut music_rt, "chapters");
+            music_rt.frame(0.5);
+            let x_open = rect_of(&music_rt, "music-stage")[0];
+            let m_side = rect_of(&music_rt, "left-sidebar");
+            let m_dock = rect_of(&music_rt, "dock");
+            assert!(
+                music_rt.find("sidebar-compact-scrim").is_none(),
+                "SideSplit ({mw}x{mh}) should not show compact overlay scrim"
+            );
+            assert!(
+                x_open > x_closed + 30.,
+                "Music stage ({mw}x{mh}) should shift rightward when left sidebar opens: closed={x_closed}, open={x_open}"
+            );
+            assert!(
+                m_side[1] + m_side[3] >= mh - 20.,
+                "Sidebar ({mw}x{mh}) must fill full height down to bottom: {m_side:?}"
+            );
+            assert!(
+                m_dock[0] >= m_side[0] + m_side[2],
+                "Music dock ({mw}x{mh}) {m_dock:?} must yield clear of full-height sidebar {m_side:?}"
+            );
+            if mw >= 1900. {
+                assert!(
+                    m_side[2] >= 320.,
+                    "Wide 1080p sidebar should scale up to Spacious width, got {:?}",
+                    m_side
+                );
+            }
+        }
+
+        //    - CompactAboveDock (420x600 tall narrow window): full-width sidebar stacks cleanly
+        //      ABOVE the unobstructed bottom dock over a soft blurred scrim with ZERO overlap!
+        let mut narrow_rt = music_window((420., 600.), "[00:05.00]江南\n");
+        narrow_rt.frame(0.3);
+        tap(&mut narrow_rt, "chapters");
+        narrow_rt.frame(0.4);
+        let n_side = rect_of(&narrow_rt, "left-sidebar");
+        let n_dock = rect_of(&narrow_rt, "dock");
+        assert!(
+            narrow_rt.find("sidebar-compact-scrim").is_some()
+                && n_side[2] >= 390.
+                && n_side[1] + n_side[3] <= n_dock[1] + 1.,
+            "420x600 compact sidebar ({n_side:?}) must span full width cleanly above dock ({n_dock:?})"
+        );
+
+        //    - CompactFull (400x280 minimum window): full-width full-height sheet, dock yields cleanly.
+        let mut mini_rt = music_window((400., 280.), "[00:05.00]江南\n");
+        mini_rt.frame(0.3);
+        tap(&mut mini_rt, "chapters");
+        mini_rt.frame(0.4);
+        let u_side = rect_of(&mini_rt, "left-sidebar");
+        assert!(
+            mini_rt.find("sidebar-compact-scrim").is_some()
+                && mini_rt.find("dock").is_none()
+                && u_side[2] >= 370.
+                && u_side[3] >= 200.,
+            "400x280 compact sheet ({u_side:?}) should use full width & height with dock yielded"
+        );
+
+        // 5. Short title + very long artist (e.g. "SUPERPOWER · 无畏契约&쥴리 (KISS OF LIFE)/...")
+        //    must flow unused title budget to the artist so there is NO dead blank whitespace gap!
+        let mut long_rt = music_window((992., 558.), "[00:05.00]Pain is my superpower\n");
+        long_rt.update(|s, tx| {
+            s.lyrics.query = Some(crate::lyrics::SongQuery {
+                title: "SUPERPOWER".into(),
+                artist: Some(
+                    "无畏契约&쥴리 (KISS OF LIFE)/나띠 (KISS OF LIFE)/段宜恩 (MARK)".into(),
+                ),
+                album: None,
+                duration: 182.,
+            });
+            tx.instant();
+        });
+        long_rt.frame(0.25);
+        let pill_r = rect_of(&long_rt, "file-info");
+        let artist_r = rect_of(&long_rt, "file-artist");
+        let right_gap = (pill_r[0] + pill_r[2]) - (artist_r[0] + artist_r[2]);
+        assert!(
+            right_gap <= 48.,
+            "artist text ({artist_r:?}) inside file-info ({pill_r:?}) left dead blank gap of {right_gap}px"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3116,6 +3992,8 @@ mod tests {
             s.library.record_recent(&clip, 24., 180.);
         });
         rt.frame(0.15);
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.2);
 
         let rect_of = |rt: &Runtime<Player>, key: &str| {
             rt.elements()
@@ -3125,6 +4003,7 @@ mod tests {
                 .rect
         };
         let home_row_std = rect_of(&rt, "recent-0")[3];
+        let omnibox_h_std = rect_of(&rt, "home-search-box")[3];
 
         // Open Settings -> Appearance and inspect default Standard scale.
         tap(&mut rt, "settings");
@@ -3157,19 +4036,749 @@ mod tests {
         rt.frame(0.15);
         assert!(rt.find("search-focus-4").is_some());
 
-        // Return Home and verify list row height grew while 50/50 tab alignment holds.
+        // Return Home and verify drawer row height and Omnibox capsule scaled cleanly.
         tap(&mut rt, "dismiss-settings");
         rt.frame(0.25);
         let home_row_large = rect_of(&rt, "recent-0")[3];
+        let omnibox_h_large = rect_of(&rt, "home-search-box")[3];
         assert!(
             home_row_large > home_row_std + 6.,
             "expected Home row growth: {home_row_std} -> {home_row_large}"
         );
-        let recent_tab = rect_of(&rt, "tab-recent");
-        let playlist_tab = rect_of(&rt, "playlist-tab");
-        let search_box = rect_of(&rt, "home-search-box");
-        assert!((recent_tab[2] - playlist_tab[2]).abs() <= 1.0);
-        assert!((recent_tab[0] - search_box[0]).abs() <= 1.0);
+        assert!(
+            omnibox_h_large > omnibox_h_std + 3.,
+            "expected Omnibox growth: {omnibox_h_std} -> {omnibox_h_large}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_marks_the_current_file_independently_of_pointer_and_list_order() {
+        for size in [(992., 558.), (400., 280.)] {
+            let mut rt = music_window(size, "");
+            rt.update(|s, tx| {
+                s.home(tx);
+                s.library.record_recent(std::path::Path::new("other/潮汐之外.flac"), 0., 120.);
+                s.toggle_home_drawer(crate::HomeDrawer::Recent, tx);
+                s.media.time = 32.;
+            });
+            rt.frame(0.5);
+            let first = rt.find("recent-0").unwrap();
+            let second = rt.find("recent-1").unwrap();
+            rt.pointer_move(first.0, first.1);
+            rt.frame(0.4);
+            assert!((rt.find("home-now-playing").unwrap().1 - second.1).abs() < 1.);
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("00:32 / 02:00")));
+            rt.update(|s, _| {
+                s.media.file = Some(std::path::Path::new("other/潮汐之外.flac").into());
+                s.media.phase = ktp_core::Phase::Paused;
+            });
+            rt.frame(0.4);
+            assert!((rt.find("home-now-playing").unwrap().1 - first.1).abs() < 1.);
+            rt.update(|s, _| {
+                s.library.playlists.push(crate::library::Playlist {
+                    name: "收藏".into(),
+                    ..Default::default()
+                });
+                s.library.source = crate::library::HomeSource::Playlist(0);
+                s.library.playlist_media = vec![crate::library::PlaylistMedia {
+                    path: "other/潮汐之外.flac".into(),
+                    name: "潮汐之外.flac".into(),
+                    size: 256,
+                    is_stream: false,
+                }];
+                s.home_drawer = Some(crate::HomeDrawer::Playlist);
+            });
+            rt.frame(0.5);
+            let item = rt.find("playlist-item-0").unwrap();
+            assert!((rt.find("home-now-playing").unwrap().1 - item.1).abs() < 1.);
+            rt.update(|s, tx| s.stop_background(tx));
+            rt.frame(0.4);
+            assert!(rt.find("home-now-playing").is_none());
+        }
+    }
+
+    #[test]
+    fn background_playback_persists_island_on_home_resumes_stops_and_settles_idle() {
+        let mut rt = music_window((992., 558.), "[00:05.00]第一句歌词\n[00:10.00]正在播放的歌词\n");
+        rt.state.media.time = 11.0;
+        rt.frame(0.2);
+
+        // Returning home keeps audio playing inside the collapsed resting background island
+        // matching the playback page's collapsed pill (`bg-mini-status`, `bg-mini-name`,
+        // `bg-mini-time`, `PILL_HEIGHT = 40pt`), and expands smoothly on hover!
+        tap(&mut rt, "home");
+        rt.frame(0.3);
+        assert!(rt.state.showing_home() && rt.state.has_background_playback());
+        assert!(rt.find("home-flow-backdrop").is_some());
+        assert!(rt.find("bg-player-island").is_some());
+        assert!(rt.find("bg-island-glass").is_some());
+        assert!(rt.find("bg-island-resting").is_some());
+        assert!(rt.find("bg-mini-status").is_some());
+        assert!(rt.find("bg-mini-name").is_some());
+        assert!(rt.find("bg-mini-time").is_some());
+        assert!(rt.find("bg-island-ring").is_none());
+        let pill_rect = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bg-player-island"))
+            .unwrap()
+            .rect;
+        assert!(
+            (pill_rect[3] - transport::PILL_HEIGHT).abs() < 0.5,
+            "Home collapsed island height should match playback mini pill: {pill_rect:?}"
+        );
+
+        // Hovering expands the resting pill into full controls!
+        let (ix, iy) = rt.find("bg-player-island").unwrap();
+        rt.pointer_move(ix, iy);
+        rt.frame(0.3);
+        assert!(rt.find("bg-island-open").is_some());
+        assert!(rt.find("bg-island-play").is_some());
+        assert!(rt.find("bg-island-close").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("正在播放的歌词")),
+            "expected live lyric inside expanded background island"
+        );
+
+        // Opening the Recent drawer while background playback runs must never overlap the island.
+        rt.update(|s, _| {
+            for i in 0..10 {
+                s.library.record_recent(
+                    std::path::Path::new(&format!("track_{i:02}.flac")),
+                    10.,
+                    180.,
+                );
+            }
+        });
+        tap(&mut rt, "tab-recent");
+        rt.frame(0.3);
+        let rect_of = |rt: &Runtime<Player>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let drawer_r = rect_of(&rt, "home-drawer-card");
+        let island_r = rect_of(&rt, "bg-player-island");
+        assert!(
+            drawer_r[1] + drawer_r[3] <= island_r[1] + 1.,
+            "Home drawer ({drawer_r:?}) overlapped background island ({island_r:?})"
+        );
+
+        // Clicking the resting or expanded island returns seamlessly to the full playback stage.
+        let (ix, iy) = rt.find("bg-player-island").unwrap();
+        rt.pointer_move(ix, iy);
+        rt.frame(0.25);
+        tap(&mut rt, "bg-island-open");
+        rt.frame(0.3);
+        assert!(!rt.state.showing_home() && !rt.state.has_background_playback());
+        assert!(rt.find("music-page").is_some() && rt.find("bg-player-island").is_none());
+
+        // Return to Home again, pause playback, and verify 0 idle GPU redraws after decay settles.
+        rt.key(Key::Command('w').into());
+        rt.frame(0.2);
+        assert!(rt.state.has_background_playback() && rt.find("bg-player-island").is_some());
+        rt.state.media.phase = ktp_core::Phase::Paused;
+        rt.state.media.music = Default::default();
+        rt.state.toast = None;
+        for step in 0..80 {
+            rt.frame(0.05 * (step as f64 + 1.));
+        }
+        assert!(
+            !rt.state.music_light.advance(0.03, Default::default()),
+            "paused background music light must settle to 0 idle redraws"
+        );
+
+        // Hovering and clicking close on the background island stops playback cleanly.
+        let (ix, iy) = rt.find("bg-player-island").unwrap();
+        rt.pointer_move(ix, iy);
+        rt.frame(0.25);
+        tap(&mut rt, "bg-island-close");
+        rt.frame(0.3);
+        assert!(
+            rt.state.media.file.is_none()
+                && !rt.state.has_background_playback()
+                && rt.find("bg-player-island").is_none()
+        );
+
+        // Settings -> Island tab now hosts the graduated background-playback toggle and applies live.
+        tap(&mut rt, "settings");
+        rt.frame(0.2);
+        tap(&mut rt, "tab-island");
+        rt.frame(0.2);
+        let host_rect = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings-scroll-host"))
+            .unwrap()
+            .rect;
+        rt.wheel_event(
+            rune::WheelEvent::new(0., -360.)
+                .at(host_rect[0] + host_rect[2] * 0.5, host_rect[1] + host_rect[3] * 0.5)
+                .notch(true),
+        );
+        rt.frame(0.25);
+        assert!(rt.find("background-playback").is_some());
+        tap(&mut rt, "background-playback");
+        rt.frame(0.2);
+        assert!(!rt.state.settings.background_playback);
+    }
+
+    #[test]
+    fn video_background_playback_shows_collapsed_island_and_adaptive_flow_backdrop() {
+        let mut rt = fixture((992., 558.));
+        tap(&mut rt, "home");
+        rt.frame(0.3);
+        assert!(rt.state.showing_home() && rt.state.has_background_playback());
+        assert!(rt.find("home-flow-backdrop").is_some());
+        assert!(rt.find("bg-island-resting").is_some());
+        assert!(rt.find("bg-island-video-thumb").is_some());
+        assert!(rt.find("bg-island-ring").is_none());
+
+        // Hovering expands into full controls; moving away collapses back after grace period.
+        let (ix, iy) = rt.find("bg-player-island").unwrap();
+        rt.pointer_move(ix, iy);
+        rt.frame(0.3);
+        assert!(rt.find("bg-island-open").is_some() && rt.find("bg-island-close").is_some());
+        rt.pointer_move(20., 20.);
+        rt.frame(0.4);
+        assert!(rt.find("bg-island-resting").is_some());
+    }
+
+    #[test]
+    fn search_everything_works_in_player_dock_and_desktop_music_island() {
+        // 1. In-player UI: Queue/Chapters button sits right next to Return (`←`) in the titlebar,
+        //    and the bottom dock's former slot now holds the Search Everything button (`dock-search`).
+        let mut rt = fixture((992., 558.));
+        rt.frame(0.2);
+        let rect_of = |rt: &Runtime<Player>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let home_r = rect_of(&rt, "home");
+        let chap_r = rect_of(&rt, "chapters");
+        assert!(
+            chap_r[0] > home_r[0] && (chap_r[1] - home_r[1]).abs() < 1.5,
+            "chapters button ({chap_r:?}) should sit directly right of home ({home_r:?})"
+        );
+        assert!(rt.find("dock-search").is_some());
+
+        // Tapping `dock-search` opens the in-player Spotlight Search Everything overlay
+        // with a pure Liquid Glass search bar (NEVER showing the 4 Home buttons even if all 4 are pinned).
+        rt.state.settings.home_pinned_actions = crate::settings::HomePinnedActions::ALL;
+        tap(&mut rt, "dock-search");
+        rt.frame(0.25);
+        assert!(rt.state.omni_overlay && rt.find("omni-overlay-scrim").is_some());
+        assert!(
+            rt.find("home-action-dock").is_none(),
+            "in-player search bar must stay pure without the 4 Home action icons"
+        );
+        tap(&mut rt, "home-search");
+        rt.key(Key::Text("深色".into()).into());
+        rt.frame(0.05);
+        let mid_bar = rect_of(&rt, "home-search-box");
+        let mid_res = rect_of(&rt, "home-omni-results");
+        assert!(
+            mid_res[1] >= mid_bar[1] + mid_bar[3] - 24.,
+            "results card ({mid_res:?}) must emerge cleanly from beneath search bar ({mid_bar:?}) without jumping above it"
+        );
+        rt.frame(0.25);
+        assert!(rt.find("home-omni-results").is_some());
+        rt.key(Key::Escape.into());
+        rt.frame(0.15);
+        rt.key(Key::Escape.into());
+        rt.frame(0.2);
+        assert!(!rt.state.omni_overlay && rt.find("omni-overlay-scrim").is_none());
+
+        // Chinese IME preedit + commit in the same frame AND clipboard paste must both animate
+        // `home-omni-stack` / `home-omni-results` instead of snapping instantaneously!
+        let mut ime_rt = window(Player::new(None), (992., 558.));
+        ime_rt.window_focus(true);
+        tap(&mut ime_rt, "home-search");
+        ime_rt.frame(0.15);
+        let idle_bar_y = rect_of(&ime_rt, "home-search-box")[1];
+        ime_rt.ime(rune::Ime::Preedit("ye".into(), Some((0, 2)), Vec::new()));
+        ime_rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+        ime_rt.ime(rune::Ime::Commit("液态玻璃".into()));
+        ime_rt.frame(0.05);
+        let mid_bar_y = rect_of(&ime_rt, "home-search-box")[1];
+        ime_rt.frame(0.45);
+        let settled_bar_y = rect_of(&ime_rt, "home-search-box")[1];
+        assert!(
+            ime_rt.find("home-omni-results").is_some()
+                && mid_bar_y < idle_bar_y
+                && mid_bar_y > settled_bar_y + 1.,
+            "Chinese IME commit must animate search bar smoothly instead of snapping: idle={idle_bar_y}, mid={mid_bar_y}, settled={settled_bar_y}"
+        );
+        ime_rt.key(Key::Escape.into());
+        ime_rt.frame(0.45);
+        let reset_bar_y = rect_of(&ime_rt, "home-search-box")[1];
+        ime_rt.paste("均衡器");
+        ime_rt.frame(0.05);
+        let paste_mid_y = rect_of(&ime_rt, "home-search-box")[1];
+        ime_rt.frame(0.45);
+        let paste_settled_y = rect_of(&ime_rt, "home-search-box")[1];
+        assert!(
+            ime_rt.find("home-omni-results").is_some()
+                && paste_mid_y < reset_bar_y
+                && paste_mid_y > paste_settled_y + 1.,
+            "clipboard paste must animate search bar smoothly instead of snapping: reset={reset_bar_y}, mid={paste_mid_y}, settled={paste_settled_y}"
+        );
+
+        // 2. Desktop Music Island: Search button sits directly left of Close (`×`) and morphs
+        //    the ENTIRE island into a pure Search Island while preserving the exact same Siri
+        //    Liquid Glass shell (`music-rim`).
+        let mut mi = music_window((AUDIO_OVERLAY_W, AUDIO_OVERLAY_H), "[00:05.00]江南\n");
+        mi.update(|s, tx| s.enter_mini(tx));
+        mi.frame(0.3);
+        let (sx, sy) = mi.find("audio-island-surface").unwrap();
+        mi.pointer_move(sx, sy);
+        mi.frame(0.35);
+        let search_btn = rect_of(&mi, "audio-search");
+        let close_btn = rect_of(&mi, "audio-close");
+        let before_h = rect_of(&mi, "audio-island-surface")[3];
+        assert!(
+            search_btn[0] + search_btn[2] <= close_btn[0] + 1.,
+            "audio-search ({search_btn:?}) must sit to the left of audio-close ({close_btn:?})"
+        );
+
+        tap(&mut mi, "audio-search");
+        mi.frame(0.45);
+        assert!(mi.find("audio-island-search").is_some());
+        assert!(mi.find("music-rim").is_some());
+        assert!(
+            mi.find("audio-exp-timeline").is_none() && mi.find("audio-play").is_none(),
+            "entire Music Island should morph into a pure Search Island when searching"
+        );
+        let pill_h = rect_of(&mi, "audio-island-surface")[3];
+        assert!(
+            pill_h < before_h - 40. && pill_h <= 56.,
+            "empty Search Island should morph into a compact ~50pt search pill: before={before_h}, pill={pill_h}"
+        );
+
+        tap(&mut mi, "audio-island-search");
+        mi.key(Key::Text("透明材质".into()).into());
+        mi.frame(0.45);
+        assert!(mi.find("audio-omni-hit-0").is_some());
+        let results_h = rect_of(&mi, "audio-island-surface")[3];
+        assert!(
+            results_h > pill_h + 30.,
+            "typing in Search Island should smoothly expand the same Siri Liquid Glass shell: {pill_h} -> {results_h}"
+        );
+        tap(&mut mi, "audio-omni-hit-0");
+        mi.frame(0.3);
+        assert!(
+            !mi.state.is_mini()
+                && mi.state.settings_ui.is_open()
+                && mi.state.settings_ui.focused_item == Some(2),
+            "clicking a Settings hit in Desktop Music Island should restore main window and open that setting"
+        );
+    }
+
+    #[test]
+    fn music_island_search_dismisses_on_outside_click_and_window_blur() {
+        // 1. Native floating Desktop Music Island Overlay: clicking on the desktop or another
+        //    window deactivates the overlay (`window_focus(false)`), cleanly exiting search and
+        //    collapsing back to the resting pill.
+        let mut overlay = floating_music_window();
+        overlay.window_focus(true);
+        let (ox, oy) = overlay.find("audio-island-surface").unwrap();
+        overlay.pointer_move(ox, oy);
+        overlay.frame(0.35);
+        overlay.click("audio-search");
+        overlay.frame(0.45);
+        assert!(overlay.state.search_open);
+        assert!(overlay.find("audio-island-search").is_some());
+        overlay.click("audio-island-search");
+        overlay.key(Key::Text("透明".into()).into());
+        overlay.frame(0.3);
+        assert!(overlay.state.search_open && !overlay.state.search.text.is_empty());
+
+        // Losing window focus (clicking desktop / taskbar / another window) exits search cleanly.
+        overlay.window_focus(false);
+        overlay.frame(0.5);
+        assert!(
+            !overlay.state.search_open && !overlay.state.hovered,
+            "overlay losing focus must exit search mode and collapse back to resting pill"
+        );
+        assert!(overlay.state.search.text.is_empty());
+        assert!(overlay.find("audio-island-search").is_none());
+
+        // 2. Single-window Desktop Music Island view: clicking empty canvas outside the pill
+        //    exits search mode, while clicking inside the search pill keeps it open.
+        let mut mi = music_window((AUDIO_OVERLAY_W, AUDIO_OVERLAY_H), "[00:05.00]江南\n");
+        mi.window_focus(true);
+        mi.update(|s, tx| s.enter_mini(tx));
+        mi.frame(0.3);
+        let (sx, sy) = mi.find("audio-island-surface").unwrap();
+        mi.pointer_move(sx, sy);
+        mi.frame(0.35);
+        tap(&mut mi, "audio-search");
+        mi.frame(0.45);
+        assert!(mi.state.island.audio_island_search_open);
+
+        // Clicking inside the search bar box keeps search open.
+        tap(&mut mi, "audio-island-search-box");
+        mi.frame(0.15);
+        assert!(mi.state.island.audio_island_search_open);
+
+        // Clicking outside the search surface dismisses search and collapses the island.
+        mi.pointer_down(8., AUDIO_OVERLAY_H - 8.);
+        mi.pointer_up(8., AUDIO_OVERLAY_H - 8.);
+        mi.frame(0.5);
+        assert!(
+            !mi.state.island.audio_island_search_open && !mi.state.island.audio_island_hovered,
+            "clicking outside the Music Island search bar must exit search mode"
+        );
+
+        // Reopen search and verify window focus loss also dismisses it cleanly.
+        let (sx, sy) = mi.find("audio-island-surface").unwrap();
+        mi.pointer_move(sx, sy);
+        mi.frame(0.35);
+        tap(&mut mi, "audio-search");
+        mi.frame(0.45);
+        assert!(mi.state.island.audio_island_search_open);
+        mi.window_focus(false);
+        mi.frame(0.5);
+        assert!(
+            !mi.state.island.audio_island_search_open && !mi.state.island.audio_island_hovered,
+            "losing window focus must exit Music Island search mode"
+        );
+    }
+
+    #[test]
+    fn home_offers_mini_playback_for_background_video_and_audio_and_morphs_search_2d() {
+        // 1. Video playing in background on Home -> titlebar `pip` launches Video PiP!
+        let mut vrt = fixture((992., 558.));
+        tap(&mut vrt, "home");
+        vrt.frame(0.3);
+        assert!(vrt.state.showing_home() && vrt.state.has_background_playback());
+        assert!(vrt.find("pip").is_some());
+        tap(&mut vrt, "pip");
+        vrt.frame(0.3);
+        assert_eq!(vrt.state.mini_mode, crate::MiniMode::VideoPip);
+        assert!(!vrt.state.showing_home() && vrt.find("pip-overlay").is_some());
+
+        // 2. Music playing in background on Home -> titlebar `pip` (and `bg-island-mini`)
+        //    launches Desktop Music Island!
+        let mut art = music_window((992., 558.), "[00:05.00]江南\n");
+        tap(&mut art, "home");
+        art.frame(0.3);
+        assert!(art.state.showing_home() && art.state.has_background_playback());
+        assert!(art.find("pip").is_some());
+        let (ix, iy) = art.find("bg-player-island").unwrap();
+        art.pointer_move(ix, iy);
+        art.frame(0.3);
+        assert!(art.find("bg-island-mini").is_some());
+        tap(&mut art, "bg-island-mini");
+        art.frame(0.3);
+        assert_eq!(art.state.mini_mode, crate::MiniMode::AudioIsland);
+        assert!(!art.state.showing_home() && art.find("audio-island").is_some());
+
+        // 3. Home search bar 2D fluid morph: idle pill is subtly narrower than expanded sheet,
+        //    blooms smoothly outward when opening Recent, and retracts cleanly back to idle.
+        let mut hrt = window(Player::new(None), (992., 558.));
+        let box_rect = |rt: &Runtime<Player>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("home-search-box"))
+                .unwrap()
+                .rect
+        };
+        let idle_w = box_rect(&hrt)[2];
+        tap(&mut hrt, "tab-recent");
+        hrt.frame(0.6);
+        let expanded_w = box_rect(&hrt)[2];
+        assert!(
+            expanded_w > idle_w + 12.,
+            "Home search capsule should bloom outward in 2D when expanding: idle={idle_w}, expanded={expanded_w}"
+        );
+        tap(&mut hrt, "tab-recent");
+        hrt.frame(0.6);
+        let settled_w = box_rect(&hrt)[2];
+        assert!(
+            (settled_w - idle_w).abs() < 1.5,
+            "Home search capsule should retract cleanly back to idle width: idle={idle_w}, settled={settled_w}"
+        );
+        // Quick hint chips ("试试搜 ...") are removed for a pure Spotlight-grade Home screen.
+        assert!(
+            hrt.find("home-idle-hints").is_none() && hrt.find("hint-glass").is_none(),
+            "idle Home must not render cheap suggestion chips below the search capsule"
+        );
+    }
+
+    #[test]
+    fn music_island_cover_art_is_static_rounded_rect_and_glyph_reel_lyrics_are_selectable() {
+        // 1. Without album cover art: fallback vinyl disc is present and stays circular.
+        let mut no_art = floating_music_window();
+        no_art.update(|st, _| {
+            st.snap.playing = true;
+            st.snap.cover = None;
+            st.snap.lyric = Some((0, "江南烟雨".into()));
+        });
+        no_art.frame(0.3);
+        assert!(no_art.find("audio-island-cover").is_some());
+        assert!(no_art.find("audio-lyric-0").is_some());
+        assert!(no_art.find("audio-lyric-reel").is_none());
+
+        // 2. With album cover art + GlyphReel lyric mode ("逐字轮转"):
+        //    cover renders as static rounded rectangle, and lyrics split into per-glyph reel slots
+        //    in both resting pill and expanded card!
+        let mut with_art = floating_music_window();
+        with_art.update(|st, _| {
+            st.snap.playing = true;
+            st.snap.cover = Some(rune::Pixels::from_rgba(
+                2,
+                2,
+                vec![200, 120, 80, 255, 180, 110, 70, 255, 160, 100, 60, 255, 140, 90, 50, 255],
+            ));
+            st.snap.settings.lyric_motion = crate::settings::LyricMotion::GlyphReel;
+            st.snap.lyric = Some((0, "江南烟雨".into()));
+        });
+        with_art.frame(0.35);
+        assert!(with_art.find("audio-island-cover").is_some());
+        assert!(with_art.find("audio-lyric-reel").is_some());
+        assert!(with_art.find("audio-lyric-0-g0").is_some());
+        assert!(with_art.find("audio-lyric-0-g3").is_some());
+
+        // Advance to next lyric line -> new spatial wave slots mount cleanly!
+        with_art.update(|st, tx| {
+            st.snap.lyric = Some((1, "风到这里就是粘".into()));
+            tx.animated();
+        });
+        with_art.frame(0.12);
+        assert!(with_art.find("audio-lyric-1-g0").is_some());
+        assert!(with_art.find("audio-lyric-1-g6").is_some());
+
+        // Expand card -> expanded live lyric replays GlyphReel entrance!
+        let (sx, sy) = with_art.find("audio-island-surface").unwrap();
+        with_art.pointer_move(sx, sy);
+        with_art.frame(0.08);
+        assert!(with_art.find("audio-exp-lyric-reel").is_some());
+        assert!(with_art.find("audio-exp-lyric-1-g0").is_some());
+        with_art.frame(0.4);
+
+        // Collapse back to resting pill -> resting lyric replays GlyphReel entrance too!
+        with_art.pointer_move(2., 2.);
+        with_art.frame(0.08);
+        assert!(with_art.find("audio-lyric-reel").is_some());
+        assert!(with_art.find("audio-lyric-1-g0").is_some());
+
+        // 3. Everything Search can find & switch "音乐岛歌词动效" inline ("逐字轮转").
+        let mut rt = window(Player::new(None), (992., 558.));
+        rt.window_focus(true);
+        tap(&mut rt, "home-search");
+        rt.key(Key::Text("逐字轮转".into()).into());
+        rt.frame(0.3);
+        assert!(rt.find("omni-setting-lyric-motion-1").is_some());
+        tap(&mut rt, "omni-setting-lyric-motion-1");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.settings.lyric_motion,
+            crate::settings::LyricMotion::GlyphReel
+        );
+
+        // 4. Coverless audio track picks a fresh random hue distinct from the previous track
+        //    instead of inheriting the prior track's color!
+        let mut art_rt = music_window((992., 558.), "");
+        let prev_orange = crate::palette::Palette::flat(Color::srgb(0xf48430));
+        let prev_hue = crate::palette::hue_degrees(prev_orange.accent).unwrap();
+        art_rt.update(|s, _| {
+            s.settings.accent = Accent::Video;
+            s.media.album_art_only = false;
+            s.audio_palette_path = None;
+            s.last_music_hue = Some(prev_hue);
+            s.adaptive.set_target(prev_orange, 0.0);
+            assert!(s.sync_audio_palette(1.0));
+        });
+        let next_pal = art_rt.state.adaptive.at(2.0, false);
+        let next_hue = crate::palette::hue_degrees(next_pal.accent).unwrap();
+        let hue_diff = ((next_hue - prev_hue + 540.0).rem_euclid(360.0) - 180.0).abs();
+        assert!(
+            hue_diff >= 50.0,
+            "coverless track must get a fresh hue instead of previous track's color: prev={prev_hue:.1}°, next={next_hue:.1}°"
+        );
+    }
+
+    #[test]
+    fn normal_window_resizes_persist_while_maximized_fullscreen_and_mini_do_not() {
+        let mut rt = window(Player::new(None), (1240., 710.));
+        rt.frame(0.1);
+        assert_eq!(rt.state.settings.startup_window_size(), (1240., 710.));
+
+        // User drags window to a new normal size -> remembered!
+        rt.set_viewport((1360., 780.), 1.);
+        rt.frame(0.05);
+        rt.frame(0.05);
+        assert_eq!(rt.state.settings.startup_window_size(), (1360., 780.));
+
+        // Maximized or fullscreen size must NOT overwrite the remembered normal size!
+        rt.update(|s, tx| {
+            s.observe_window_size(1920., 1040., true, false, tx);
+            s.observe_window_size(1920., 1080., false, true, tx);
+        });
+        assert_eq!(rt.state.settings.startup_window_size(), (1360., 780.));
+
+        // Mini / PiP mode resize must NOT overwrite the remembered normal size!
+        let mut vrt = fixture((1180., 660.));
+        vrt.frame(0.1);
+        assert_eq!(vrt.state.settings.startup_window_size(), (1180., 660.));
+        vrt.update(|s, tx| s.enter_mini(tx));
+        vrt.set_viewport((384., 216.), 1.);
+        vrt.frame(0.2);
+        assert_eq!(vrt.state.settings.startup_window_size(), (1180., 660.));
+
+        // Resetting preferences preserves the user's remembered window size.
+        let reset = vrt.state.settings.reset_preferences();
+        assert_eq!(reset.startup_window_size(), (1180., 660.));
+        assert!(reset.is_default_preferences());
+    }
+
+    #[test]
+    fn omni_search_everything_finds_cross_playlist_media_settings_urls_and_commands() {
+        let dir = std::env::temp_dir().join(format!("ktp-omni-search-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let anime = dir.join("鬼灭之刃_无限城篇_4K.mkv");
+        let rock = dir.join("Linkin Park - Numb.flac");
+        std::fs::write(&anime, b"video-data").unwrap();
+        std::fs::write(&rock, b"audio-data").unwrap();
+
+        let mut s = Player::new(None);
+        s.ready = true;
+        s.library
+            .create_playlist("二次元精选".into(), vec![dir.clone()], Vec::new());
+        s.library.select_source(crate::library::HomeSource::Recent);
+        let mut rt = window(s, (992., 558.));
+        rt.window_focus(true);
+
+        // 1. Cross-playlist media search works even while no drawer is open!
+        tap(&mut rt, "home-search");
+        rt.key(Key::Text("Linkin".into()).into());
+        rt.frame(0.2);
+        assert!(rt.find("home-omni-results").is_some());
+        assert!(rt.find("omni-scope-all").is_some());
+        assert!(rt.find("omni-scope-media").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Linkin Park - Numb.flac")),
+            "expected cross-playlist media hit in Omnibox results"
+        );
+        rt.key(Key::Enter.into());
+        rt.frame(0.2);
+        assert_eq!(rt.state.media.file.as_deref(), Some(rock.as_path()));
+        assert!(!rt.state.showing_home());
+
+        // Return home (now running in background!) and search "液态玻璃" -> hits Settings
+        // with inline live controls AND clicking the option title opens the Settings dialog!
+        rt.state.media.phase = ktp_core::Phase::Playing;
+        rt.state.media.duration = 200.;
+        tap(&mut rt, "home");
+        rt.frame(0.2);
+        assert!(rt.state.has_background_playback());
+
+        tap(&mut rt, "home-search");
+        rt.key(Key::Text("液态玻璃".into()).into());
+        rt.frame(0.2);
+        assert!(rt.find("omni-hit-0").is_some());
+        // No shortcut hints or bottom count footer caption in Search Everything results card.
+        assert!(
+            !rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("Enter 执行") || t.contains("一切皆可搜 · 共"))),
+            "shortcut hint / count footer should be removed from search results dropdown"
+        );
+        // Scope filter narrows to Settings cleanly, exposing live inline Glass controls!
+        tap(&mut rt, "omni-scope-settings");
+        rt.frame(0.15);
+        assert!(rt.find("omni-hit-0").is_some());
+        assert!(rt.find("omni-setting-glass").is_some());
+        assert!(rt.find("omni-setting-glass-preset-0").is_some());
+        // Adjust preset inline WITHOUT leaving search!
+        tap(&mut rt, "omni-setting-glass-preset-0");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.settings.glass_tuning,
+            crate::settings::LiquidGlassTuning::CLEAR
+        );
+        assert!(!rt.state.settings_ui.is_open());
+        // Toggle glass switch inline WITHOUT leaving search!
+        tap(&mut rt, "omni-setting-glass");
+        rt.frame(0.15);
+        assert!(!rt.state.settings.glass && !rt.state.settings_ui.is_open());
+        tap(&mut rt, "omni-setting-glass");
+        rt.frame(0.15);
+        assert!(rt.state.settings.glass);
+        // Clicking the setting option title area opens the Settings UI directly focused here!
+        tap(&mut rt, "omni-hit-0");
+        rt.frame(0.25);
+        assert!(
+            rt.state.settings_ui.is_open()
+                && rt.state.settings_ui.tab == crate::SettingsTab::Appearance
+                && rt.state.settings_ui.focused_item == Some(2),
+            "expected Omnibox Settings hit to open Appearance -> Liquid Glass directly"
+        );
+        rt.key(Key::Escape.into());
+        rt.frame(0.15);
+        rt.key(Key::Escape.into());
+        rt.frame(0.2);
+        assert!(!rt.state.settings_ui.is_open());
+
+        // On a tall 1920x1080 window, expanded drawers & search panels center vertically!
+        let mut wide_rt = window(Player::new(None), (1920., 1080.));
+        wide_rt.update(|s, _| {
+            s.library.record_recent(&anime, 12., 120.);
+        });
+        wide_rt.frame(0.1);
+        tap(&mut wide_rt, "tab-recent");
+        wide_rt.frame(0.35);
+        let box_r = wide_rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("home-search-box"))
+            .unwrap()
+            .rect;
+        assert!(
+            box_r[1] > 200.,
+            "expected expanded Home stack to center vertically on 1080p, got bar_y={}",
+            box_r[1]
+        );
+
+        // 3. Quick Command search toggles theme cleanly.
+        let prev_scheme = rt.state.settings.scheme;
+        tap(&mut rt, "home-search");
+        rt.key(Key::Text("切换浅色".into()).into());
+        rt.frame(0.2);
+        rt.key(Key::Enter.into());
+        rt.frame(0.2);
+        assert_ne!(rt.state.settings.scheme, prev_scheme);
+
+        // 4. Direct stream URL pasted into the giant search box becomes #1 hit & plays on Enter.
+        tap(&mut rt, "home-search");
+        rt.key(Key::Text("https://cdn.example.com/live/stream.m3u8".into()).into());
+        rt.frame(0.2);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("直连流")),
+            "expected direct stream badge for pasted URL"
+        );
+        rt.key(Key::Enter.into());
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.media.file.as_deref(),
+            Some(std::path::Path::new("https://cdn.example.com/live/stream.m3u8"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3352,7 +4961,7 @@ mod tests {
             if size.0 > 600. {
                 assert!((x - size.0 / 2.).abs() < 1.);
             }
-            assert!(y < rt.find("filename").unwrap().1);
+            assert!(y < rt.find("file-info").unwrap().1);
             assert!(rt.find("play").is_some());
             let joined = rt
                 .elements()
@@ -3439,8 +5048,7 @@ mod tests {
         assert!(rt.state.media.time < before_rewind - 8.);
     }
 
-    #[test]
-    fn floating_music_island_opens_smoothly_and_rebounds_after_click() {
+    fn floating_music_window() -> Runtime<AudioOverlayState> {
         let mut state = AudioOverlayState::default();
         state.snap.loaded = true;
         state.snap.title = "Lost".into();
@@ -3456,26 +5064,45 @@ mod tests {
             },
             rune::text::TextSystem::new(crate::system_font::FONTS, crate::system_font::families()),
         );
+        rt.poll = Some(audio_overlay_poll);
+        rt.frame(0.);
+        rt.frame(1.);
+        rt
+    }
+
+    #[test]
+    fn floating_music_island_opens_smoothly_and_rebounds_after_click() {
+        let mut rt = floating_music_window();
         let surface = |rt: &Runtime<AudioOverlayState>| {
             rt.elements()
                 .into_iter()
                 .find(|e| e.key.as_deref() == Some("audio-island-surface"))
                 .unwrap()
         };
-        rt.frame(0.);
-        rt.frame(1.);
         let resting = surface(&rt).rect;
         let (x, y) = rt.find("audio-island-surface").unwrap();
         rt.pointer_move(x, y);
         rt.frame(0.07);
         let opening = surface(&rt).rect;
+        let mut peak = opening[3];
+        for _ in 0..26 {
+            rt.frame(1. / 60.);
+            assert!(window_glass(&rt, "audio-island-surface").is_some());
+            peak = peak.max(surface(&rt).rect[3]);
+        }
         rt.frame(0.9);
         let expanded = surface(&rt).rect;
+        assert!((1.0..10.).contains(&(peak - expanded[3])), "height {peak} -> {expanded:?}");
         assert!(resting[3] < opening[3] && opening[3] < expanded[3]);
 
         // The same surface also handles dragging the floating window.
         rt.pointer_down(x, y);
         rt.frame(0.10);
+        // A non-uniform press isolates the glass in a local layer, losing the desktop sample.
+        for _ in 0..15 {
+            rt.frame(0.033);
+            assert!(window_glass(&rt, "audio-island-surface").is_some_and(|a| a > 0.99));
+        }
         let pressed = surface(&rt).rect;
         assert!(
             pressed[2] < expanded[2] && pressed[3] < expanded[3],
@@ -3498,6 +5125,209 @@ mod tests {
         rt.pointer_leave();
         rt.frame(0.9);
         assert_eq!(surface(&rt).rect, resting);
+    }
+
+    #[test]
+    fn floating_island_retargets_from_the_visible_frame_and_respects_reduced_motion() {
+        let mut rt = floating_music_window();
+        let height = |rt: &Runtime<AudioOverlayState>| {
+            rt.elements().into_iter()
+                .find(|e| e.key.as_deref() == Some("audio-island-surface"))
+                .unwrap().rect[3]
+        };
+        let resting = height(&rt);
+        rt.update(|st, tx| st.reveal(st.snap.clone(), tx));
+        for _ in 0..40 {
+            rt.frame(1. / 60.);
+            assert!(window_glass(&rt, "audio-island-surface").is_some());
+        }
+        let (x, y) = rt.find("audio-island-surface").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.09);
+        let opening = height(&rt);
+        rt.pointer_leave();
+        rt.frame(0.001);
+        assert!((height(&rt) - opening).abs() < 4.);
+        rt.frame(0.085);
+        let closing = height(&rt);
+        rt.pointer_move(x, y);
+        rt.frame(0.001);
+        assert!((height(&rt) - closing).abs() < 4.);
+        rt.frame(0.8);
+        let expanded = height(&rt);
+        assert!(resting < opening && opening < expanded);
+        rt.set_system_reduced_motion(true);
+        rt.pointer_leave();
+        rt.frame(1. / 60.);
+        assert_eq!(height(&rt), resting);
+        rt.pointer_move(x, y);
+        rt.frame(1. / 60.);
+        assert_eq!(height(&rt), expanded);
+    }
+
+    #[test]
+    fn music_island_drop_previews_only_inside_and_plays_a_valid_selection() {
+        let folder = std::env::temp_dir().join(format!("island-play-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let files = vec![folder.join("潮汐.flac"), folder.join("远行.mp4")];
+        for path in &files {
+            std::fs::write(path, b"media").unwrap();
+        }
+        let invalid = vec![files[0].clone(), "歌词.txt".into()];
+        let mut overlay = floating_music_window();
+        let at = overlay.find("audio-island-surface");
+        overlay.drag_files(files.clone(), Some((1., 1.)));
+        overlay.frame(0.1);
+        assert!(overlay.state.drop_intent.is_none());
+        overlay.drag_files_to(at);
+        overlay.frame(0.5);
+        assert_eq!(overlay.state.drop_intent, Some(crate::IslandDrop::Play));
+        assert!(overlay.find("audio-drop-hint").is_some());
+        let surface_h = |rt: &rune::Runtime<AudioOverlayState>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("audio-island-surface"))
+                .unwrap()
+                .rect[3]
+        };
+        let drop_h = surface_h(&overlay);
+        assert!(
+            drop_h <= 54.0,
+            "drag preview on Desktop Music Island must be a compact single-row pill: h={drop_h}"
+        );
+        assert!(
+            overlay.find("audio-island-cover").is_none()
+                && overlay.find("audio-search").is_none()
+                && overlay.find("audio-close").is_none()
+                && overlay.find("audio-play").is_none(),
+            "drag preview pill must show only the two drop zones without cover, title, or chrome"
+        );
+        // Even if the island was hovered/expanded right as the drag entered, it still
+        // collapses cleanly into the two-zone drop pill.
+        overlay.state.hovered = true;
+        overlay.frame(0.5);
+        let hovered_drop_h = surface_h(&overlay);
+        assert!(
+            hovered_drop_h <= 54.0 && overlay.find("audio-island-cover").is_none(),
+            "hovered island during drag must stay a compact two-zone pill: h={hovered_drop_h}"
+        );
+        overlay.state.hovered = false;
+        let right = overlay.find("audio-drop-queue").unwrap();
+        overlay.drag_files_to(Some(right));
+        overlay.frame(0.3);
+        assert_eq!(overlay.state.drop_intent, Some(crate::IslandDrop::Queue));
+        overlay.drag_files_to(overlay.find("audio-drop-play"));
+        overlay.frame(0.3);
+        assert_eq!(overlay.state.drop_intent, Some(crate::IslandDrop::Play));
+        assert!(window_glass(&overlay, "audio-island-surface").is_some());
+        overlay.drag_files_leave();
+        overlay.frame(0.6);
+        assert!(overlay.state.drop_intent.is_none());
+        assert!(overlay.find("audio-drop-hint").is_none());
+        overlay.drag_files(invalid.clone(), at);
+        overlay.frame(0.2);
+        assert_eq!(overlay.state.drop_intent, Some(crate::IslandDrop::Unsupported));
+        overlay.drop_files(invalid.clone(), at);
+        overlay.frame(0.6);
+        assert!(overlay.state.drop_intent.is_none());
+
+        let mut rt = music_window((680., 380.), "");
+        for target in ["file-capsule", "bg-player-island"] {
+            if target == "bg-player-island" {
+                tap(&mut rt, "home");
+                rt.frame(0.6);
+            }
+            let point = rt.find(target).expect("music drop surface");
+            rt.drag_files(files.clone(), Some(point));
+            rt.frame(0.4);
+            assert!(rt.find("audio-drop-hint").is_some(), "{target}");
+            rt.drag_files_leave();
+            rt.frame(0.6);
+            assert!(rt.find("audio-drop-hint").is_none());
+            assert!(rt.state.island.audio_drop_intent.is_none());
+        }
+        rt.update(|s, tx| {
+            s.ready = true;
+            s.resume_stage(tx);
+            s.enter_mini(tx);
+        });
+        rt.frame(0.7);
+        let original = rt.state.media.file.clone();
+        let at = rt.find("audio-island-surface");
+        assert!(at.is_some());
+        let archive = folder.join("压缩包.mp4");
+        std::fs::write(&archive, b"PK\x03\x04").unwrap();
+        for rejected in [invalid, vec![archive], vec![folder.join("已删除.mp3")]] {
+            rt.drop_files(rejected, at);
+            rt.frame(0.6);
+            assert_eq!(rt.state.media.file, original);
+            assert!(rt.state.is_audio_island());
+        }
+        rt.drop_files(files.clone(), Some((1., 1.)));
+        rt.frame(0.6);
+        assert_eq!(rt.state.media.file, original);
+        rt.drop_files(files.clone(), at);
+        rt.frame(0.6);
+        assert_eq!(rt.state.media.file.as_deref(), Some(files[0].as_path()));
+        assert_eq!(rt.state.queue.items, files);
+        assert!(rt.state.is_audio_island() && rt.state.island.audio_drop_intent.is_none());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn island_append_preserves_current_track_and_shuffle_history() {
+        let mut queue = crate::Queue::default();
+        let song = std::path::PathBuf::from("current.mp3");
+        queue.set(&song, vec!["first.mp4".into(), song.clone()], None);
+        queue.history.push(0);
+        let paths = vec![song.clone(), "last.wav".into(), "last.wav".into()];
+        assert_eq!(queue.append(Some(&song), paths), 1);
+        assert_eq!(queue.index, 1);
+        assert_eq!(queue.history, [0]);
+        assert_eq!(queue.items[queue.index], song);
+        assert_eq!(queue.items.last().unwrap(), std::path::Path::new("last.wav"));
+    }
+
+    #[test]
+    fn music_island_folder_queue_and_lyrics_preserve_current_playback() {
+        let folder = std::env::temp_dir().join(format!("island-drop-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let song = folder.join("01.flac");
+        let video = folder.join("02.mp4");
+        let lyrics = folder.join("sidecar.LRC");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&song, b"song").unwrap();
+        std::fs::write(&lyrics, "[00:00.00]测试歌词").unwrap();
+        let mut rt = music_window((680., 380.), "");
+        rt.update(|s, tx| {
+            s.ready = true;
+            s.enter_mini(tx);
+        });
+        rt.frame(0.7);
+        let original = rt.state.media.file.as_deref().unwrap().to_owned();
+        for _ in 0..2 {
+            rt.drag_files(vec![folder.clone()], rt.find("audio-island-surface"));
+            rt.frame(0.5);
+            let right = rt.find("audio-drop-queue").unwrap();
+            rt.drop_files(vec![folder.clone()], Some(right));
+            rt.frame(1.5);
+            assert_eq!(rt.state.media.file.as_deref(), Some(original.as_path()));
+            assert_eq!(rt.state.queue.items, [original.clone(), song.clone(), video.clone()]);
+            assert_eq!(rt.state.queue.index, 0);
+        }
+        rt.drag_files(vec![lyrics.clone()], rt.find("audio-island-surface"));
+        rt.frame(0.5);
+        assert_eq!(rt.state.island.audio_drop_intent, Some(crate::IslandDrop::Lyrics));
+        rt.drop_files(vec![lyrics], rt.find("audio-island-surface"));
+        rt.frame(1.5);
+        assert!(rt.state.lyrics.current.is_some());
+        assert_eq!(rt.state.media.file.as_deref(), Some(original.as_path()));
+        rt.drag_files(vec![folder.clone()], rt.find("audio-island-surface"));
+        rt.frame(0.5);
+        rt.drop_files(vec![folder.clone()], rt.find("audio-drop-play"));
+        rt.frame(0.5);
+        assert_eq!(rt.state.queue.items, [song, video]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -3576,7 +5406,7 @@ mod tests {
                 && rt.find("audio-island-surface").is_some()
                 && rt.find("pip-overlay").is_none()
         );
-        assert!(rt.find("audio-island-cover").is_some() && rt.find("audio-island-progress").is_some());
+        assert!(rt.find("audio-island-cover").is_some() && rt.find("audio-island-progress").is_none());
 
         let joined = |rt: &Runtime<Player>| -> String {
             rt.elements()
@@ -3797,9 +5627,14 @@ mod tests {
         rt.frame(0.15);
         assert_eq!(rt.state.mini_mode, crate::MiniMode::AudioIsland);
 
-        // 4. Switching from audio to real video while in AudioIsland auto-routes to VideoPip!
+        // Stay in the existing window until the incoming stream is confirmed.
         rt.update(|s, tx| {
             s.open(clip.clone(), tx);
+            assert_eq!(s.mini_mode, crate::MiniMode::AudioIsland);
+            assert_eq!(s.media.phase, ktp_core::Phase::Opening);
+            let mut loaded = s.media.clone();
+            loaded.phase = ktp_core::Phase::Playing;
+            s.update_playback(loaded, tx);
         });
         rt.frame(0.15);
         assert_eq!(rt.state.mini_mode, crate::MiniMode::VideoPip);
@@ -3934,6 +5769,7 @@ mod tests {
         rt.frame(0.3);
         assert_eq!(rt.state.panel, Some(Panel::Equalizer));
         assert!(rt.find("equalizer-flyout").is_some());
+        assert!(window_glass(&rt, "equalizer-flyout").is_some());
         assert!(
             rt.elements()
                 .iter()
@@ -4137,8 +5973,8 @@ mod tests {
                 crate::SettingsTab::About,
             ] {
                 rt.update(|s, tx| {
-                    s.settings_tab = tab;
-                    s.settings_dropdown = match tab {
+                    s.settings_ui.tab = tab;
+                    s.settings_ui.open_dropdown = match tab {
                         crate::SettingsTab::Appearance => Some("text-scale"),
                         crate::SettingsTab::Island => Some("delay"),
                         crate::SettingsTab::Playback => Some("eq-scope-mode"),
@@ -4166,8 +6002,8 @@ mod tests {
             assert_sane_rects(&v_rt, &format!("video-eq-{vw}x{vh}"));
             v_rt.update(|s, tx| {
                 s.appearance(true, tx);
-                s.settings_tab = crate::SettingsTab::Playback;
-                s.settings_dropdown = Some("jump");
+                s.settings_ui.tab = crate::SettingsTab::Playback;
+                s.settings_ui.open_dropdown = Some("jump");
             });
             v_rt.frame(0.15);
             assert_sane_rects(&v_rt, &format!("video-settings-dialog-{vw}x{vh}"));
@@ -4305,6 +6141,7 @@ mod tests {
                     ),
                     asset_name: Some("PlayerLand-Windows-x64.zip".into()),
                     published_at: Some("2026-12-22".into()),
+                    is_prerelease: false,
                     is_patch: false,
                     revision_stamp: None,
                 },
@@ -4403,13 +6240,14 @@ mod tests {
         rt.frame(0.2);
         assert!(rt.state.updater.download.is_active());
         assert!(rt.find("update-island-progress").is_some());
-        // Collapsing while downloading keeps live percentage AND the playback-island perimeter ring visible!
+        // The collapsed update pill keeps its status text without an outline.
         tap(&mut rt, "update-island-hide-bg");
         rt.frame(0.4);
         assert!(
             !rt.state.updater.expanded
                 && rt.find("update-island").is_some()
-                && rt.find("update-island-ring").is_some()
+                && rt.find("update-island-pill-body").is_some()
+                && rt.find("update-island-ring").is_none()
         );
         rt.update(|s, tx| {
             s.updater.set_preview_download(crate::updater::DownloadState::Idle);
@@ -4433,5 +6271,1049 @@ mod tests {
         tap(&mut rt, "about-check-update");
         rt.frame(0.25);
         assert!(rt.state.updater.expanded && rt.find("update-island-notes").is_some());
+    }
+
+    #[test]
+    fn music_controls_retain_glass_when_returning_from_search() {
+        let mut rt = music_window((992., 558.), "");
+        rt.update(|s, tx| s.open_omni_overlay(tx));
+        rt.frame(0.6);
+        rt.update(|s, tx| {
+            s.close_omni_overlay(tx);
+            s.reveal(tx);
+            s.expand(tx);
+        });
+        for _ in 0..16 {
+            rt.frame(1. / 60.);
+            for key in ["music-dock-light", "file-liquid-glass"] {
+                assert!(window_glass(&rt, key).is_some(), "{key} lost its backdrop during entry");
+            }
+        }
+    }
+
+    #[test]
+    fn dock_and_music_island_collapse_stay_centered_without_snap() {
+        let bounds_of = |rt: &Runtime<Player>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+
+        // 1. Audio dock: full progress bar -> playback island pill collapses symmetrically in place.
+        let mut rt = music_window(
+            (994., 558.),
+            "[00:01]Feels like insomnia\n[00:10]ah ah ah",
+        );
+        let dock_rect = bounds_of(&rt, "dock");
+        let expected_cx = dock_rect[0] + dock_rect[2] * 0.5;
+        rt.update(|s, tx| {
+            s.island.expanded = false;
+            tx.animated();
+        });
+        for dt in [0.02, 0.03, 0.04, 0.05, 0.08, 0.25] {
+            rt.frame(dt);
+            let surf = bounds_of(&rt, "island-surface");
+            let glass = bounds_of(&rt, "music-dock-light");
+            let surf_cx = surf[0] + surf[2] * 0.5;
+            let glass_cx = glass[0] + glass[2] * 0.5;
+            assert!(
+                (surf_cx - expected_cx).abs() < 0.75,
+                "audio island-surface drifted at dt={dt}: surf_cx={surf_cx} expected={expected_cx}"
+            );
+            assert!(
+                (glass_cx - expected_cx).abs() < 0.75,
+                "music-dock-light drifted at dt={dt}: glass_cx={glass_cx} expected={expected_cx}"
+            );
+            assert!(
+                (glass[0] - surf[0]).abs() < 0.75 && (glass[2] - surf[2]).abs() < 0.75,
+                "music-dock-light decoupled from island-surface at dt={dt}: glass={glass:?} surf={surf:?}"
+            );
+        }
+
+        // 2. Floating music island: expanded card -> collapsed pill keeps glass & spinning disc locked.
+        rt.update(|s, tx| {
+            s.enter_mini(tx);
+        });
+        rt.frame(0.5);
+        rt.update(|s, tx| {
+            s.island.audio_island_hovered = true;
+            tx.animated();
+        });
+        rt.frame(0.5);
+        let exp_surf = bounds_of(&rt, "audio-island-surface");
+        let island_cx = exp_surf[0] + exp_surf[2] * 0.5;
+        rt.update(|s, tx| {
+            s.island.audio_island_hovered = false;
+            tx.animated();
+        });
+        for dt in [0.02, 0.03, 0.05, 0.08, 0.25] {
+            rt.frame(dt);
+            let surf = bounds_of(&rt, "audio-island-surface");
+            let rim = bounds_of(&rt, "music-rim");
+            let cover = bounds_of(&rt, "audio-island-cover");
+            let spin = bounds_of(&rt, "audio-disc-spin");
+            let surf_cx = surf[0] + surf[2] * 0.5;
+            assert!(
+                (surf_cx - island_cx).abs() < 0.75,
+                "floating music island center drifted at dt={dt}: {surf_cx} vs {island_cx}"
+            );
+            assert!(
+                (rim[0] - surf[0]).abs() < 0.75 && (rim[2] - surf[2]).abs() < 0.75,
+                "music-rim decoupled from audio-island-surface at dt={dt}: rim={rim:?} surf={surf:?}"
+            );
+            let spin_cx = spin[0] + spin[2] * 0.5;
+            let spin_cy = spin[1] + spin[3] * 0.5;
+            let cover_cx = cover[0] + cover[2] * 0.5;
+            let cover_cy = cover[1] + cover[3] * 0.5;
+            assert!(
+                (spin_cx - cover_cx).abs() < 0.75 && (spin_cy - cover_cy).abs() < 0.75,
+                "audio-disc-spin center drifted from audio-island-cover at dt={dt}: spin={spin:?} cover={cover:?}"
+            );
+            assert!(
+                spin[2] >= cover[2] - 0.75 && spin[3] >= cover[3] - 0.75,
+                "audio-disc-spin snapped smaller than audio-island-cover at dt={dt}: spin={spin:?} cover={cover:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flyout_and_seek_droplet_mount_apple_liquid_glass_surfaces() {
+        let mut rt = fixture((992., 558.));
+        rt.frame(0.3);
+
+        // 1. Speed / Tracks flyouts and the floating left Chapters/Playlist sidebar mount
+        //    pixel-locked Liquid Glass layers.
+        for panel in [Panel::Speed, Panel::Tracks, Panel::Chapters] {
+            rt.update(|s, tx| {
+                s.panel = Some(panel);
+                tx.animated();
+            });
+            rt.frame(0.2);
+            let key = if panel == Panel::Chapters { "left-sidebar" } else { "flyout" };
+            assert!(
+                window_glass(&rt, key).is_some(),
+                "{panel:?} glass must match {key} bounds and sample the window"
+            );
+        }
+
+        // 2. Active seek scrubbing mounts the transient Clear Liquid Glass droplet lens and
+        //    dismisses it cleanly when released.
+        rt.update(|s, tx| {
+            s.panel = None;
+            tx.animated();
+        });
+        rt.frame(0.2);
+        assert!(rt.find("seek-lens-droplet").is_none());
+        let (sx, sy) = rt.find("seek").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.frame(0.1);
+        assert!(
+            rt.find("seek-lens-droplet").is_some(),
+            "active seek scrubbing must mount transient Liquid Glass droplet lens"
+        );
+        rt.pointer_up(sx, sy);
+        rt.frame(0.25);
+        assert!(
+            rt.find("seek-lens-droplet").is_none(),
+            "seek droplet lens must dismiss cleanly after scrub release"
+        );
+
+        // 3. Hovering the seek bar mounts a Liquid Glass preview pill.
+        rt.pointer_move(sx, sy);
+        rt.frame(0.1);
+        assert!(
+            rt.find("preview-liquid-glass").is_some(),
+            "seek preview bubble must mount preview-liquid-glass"
+        );
+
+        // 4. Opening Settings over playback mounts AdaptiveRegular Liquid Glass.
+        rt.update(|s, tx| s.appearance(true, tx));
+        rt.frame(0.2);
+        assert!(
+            window_glass(&rt, "settings-dialog").is_some(),
+            "in-playback settings glass must sample the video"
+        );
+
+        // 5. Floating Music Island active seek scrubbing mounts transient audio-seek-lens-droplet.
+        let mut mrt = music_window((680., 192.), "[00:01]Feels like insomnia\n[00:10]ah ah ah");
+        mrt.update(|s, tx| {
+            s.enter_mini(tx);
+        });
+        mrt.frame(0.4);
+        mrt.update(|s, tx| {
+            s.island.audio_island_hovered = true;
+            tx.animated();
+        });
+        mrt.frame(0.5);
+        assert!(mrt.find("audio-seek-lens-droplet").is_none());
+        let (asx, asy) = mrt.find("audio-scrub").expect("expanded audio island must expose audio-scrub");
+        mrt.pointer_down(asx, asy);
+        mrt.frame(0.1);
+        assert!(
+            mrt.find("audio-seek-lens-droplet").is_some(),
+            "active audio island scrubbing must mount transient Liquid Glass droplet lens"
+        );
+        mrt.pointer_up(asx, asy);
+        mrt.frame(0.25);
+        assert!(
+            mrt.find("audio-seek-lens-droplet").is_none(),
+            "audio seek droplet lens must dismiss cleanly after release"
+        );
+    }
+
+    #[test]
+    fn appearance_liquid_glass_tuning_presets_reset_and_sliders() {
+        let mut rt = window(Player::new(None), (992., 558.));
+        tap(&mut rt, "settings");
+        rt.frame(0.4);
+        assert_eq!(rt.state.settings_ui.tab, crate::SettingsTab::Appearance);
+        assert!(window_glass(&rt, "settings-dialog").is_some());
+        assert!(rt.state.settings.glass);
+        assert_eq!(
+            rt.state.settings.glass_tuning,
+            crate::settings::LiquidGlassTuning::STANDARD
+        );
+        assert!(
+            rt.find("glass-tuning-panel").is_some(),
+            "Liquid Glass tuning panel must be visible when glass is enabled"
+        );
+
+        // Preset buttons apply calibrated optical profiles immediately.
+        tap(&mut rt, "glass-preset-clear");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.settings.glass_tuning,
+            crate::settings::LiquidGlassTuning::CLEAR
+        );
+
+        tap(&mut rt, "glass-preset-deep");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.settings.glass_tuning,
+            crate::settings::LiquidGlassTuning::DEEP
+        );
+
+        // Reset restores exact 100% standard defaults.
+        tap(&mut rt, "glass-tuning-reset");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.settings.glass_tuning,
+            crate::settings::LiquidGlassTuning::STANDARD
+        );
+
+        // Sliders stay tucked cleanly until the user expands "自定义".
+        assert!(rt.find("glass-tuning-sliders").is_none());
+        tap(&mut rt, "glass-tuning-toggle");
+        rt.frame(0.2);
+        assert!(rt.find("glass-tuning-sliders").is_some());
+
+        // Dragging the flow slider updates tuning smoothly.
+        let flow_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("glass-slider-flow"))
+            .expect("flow slider must exist")
+            .rect;
+        let drag_y = flow_rect[1] + flow_rect[3] * 0.5;
+        let right_x = flow_rect[0] + flow_rect[2] * 0.85;
+        rt.pointer_down(right_x, drag_y);
+        rt.pointer_move(right_x, drag_y);
+        rt.frame(0.1);
+        assert!(
+            rt.state.settings.glass_tuning.flow > 140,
+            "expected flow > 140 after dragging right, got {}",
+            rt.state.settings.glass_tuning.flow
+        );
+        rt.pointer_up(right_x, drag_y);
+        rt.frame(0.1);
+
+        // Turning off transparent glass hides the tuning panel cleanly.
+        tap(&mut rt, "glass");
+        rt.frame(0.2);
+        assert!(!rt.state.settings.glass);
+        assert!(
+            rt.find("glass-tuning-panel").is_none(),
+            "Liquid Glass tuning panel must hide when glass is disabled"
+        );
+    }
+
+    #[test]
+    fn settings_dropdown_keeps_its_bounds_while_the_button_rebounds() {
+        use crate::SettingsTab::{Appearance, Island, Playback};
+        for (tab, group) in [
+            (Appearance, "text-scale"),
+            (Island, "delay"),
+            (Playback, "order"),
+            (Playback, "jump"),
+            (Playback, "volstep"),
+            (Playback, "eq-scope-mode"),
+        ] {
+            let mut rt = window(Player::new(None), (992., 558.));
+            rt.update(|s, tx| {
+                s.settings.motion = true;
+                s.open_settings(tab, tx);
+            });
+            rt.frame(0.8);
+            let (x, y) = rt.find(&format!("{group}-dropdown")).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            // A tap without a held frame misses the trigger's press scale.
+            rt.frame(0.10);
+            rt.pointer_up(x, y);
+            let keys = [format!("{group}-menu"), format!("{group}-1")];
+            let bounds = |rt: &Runtime<Player>| {
+                let nodes = rt.elements();
+                keys.each_ref().map(|key| {
+                    nodes.iter().find(|e| e.key.as_ref() == Some(key)).unwrap().rect
+                })
+            };
+            rt.frame(1. / 60.);
+            let first = bounds(&rt);
+            for _ in 0..25 {
+                rt.frame(1. / 60.);
+                for (start, current) in first.into_iter().zip(bounds(&rt)) {
+                    assert!(
+                        start.iter().zip(current).all(|(a, b)| (a - b).abs() < 0.1),
+                        "{group} moved during entry: {start:?} -> {current:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_modal_scrolls_smoothly_and_reveals_all_dropdowns() {
+        let mut rt = window(Player::new(None), (992., 558.));
+        tap(&mut rt, "settings");
+        rt.frame(0.35);
+        assert!(
+            rt.find("settings-dialog").is_some()
+                && window_glass(&rt, "settings-dialog").is_some()
+                && rt.find("settings-sidebar").is_some()
+        );
+
+        let rect_of = |rt: &Runtime<Player>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+
+        // 1. Real mouse wheel scrolling works across tall tabs (Playback, Help, About) and shows scrollbar.
+        for (tab_key, probe_key) in [
+            ("tab-playback", "order-dropdown"),
+            ("tab-help", "key-guide"),
+            ("tab-about", "about-page"),
+        ] {
+            tap(&mut rt, tab_key);
+            rt.frame(0.25);
+            let host = rect_of(&rt, "settings-scroll-host");
+            let before_y = rect_of(&rt, probe_key)[1];
+            rt.wheel_event(
+                rune::WheelEvent::new(0., -220.)
+                    .at(host[0] + host[2] * 0.5, host[1] + host[3] * 0.5)
+                    .notch(true),
+            );
+            rt.frame(0.25);
+            let after_y = rect_of(&rt, probe_key)[1];
+            assert!(
+                after_y < before_y - 20.,
+                "{tab_key} failed to scroll on mouse wheel: before={before_y} after={after_y}"
+            );
+            assert!(
+                rt.find("settings-scrollbar").is_some()
+                    && rt.find("settings-scrollbar-thumb").is_some(),
+                "{tab_key} should render interactive overlay scrollbar when overflowing"
+            );
+        }
+
+        // 2. Every dropdown across Appearance, Island, and Playback floats cleanly above cards
+        //    without stretching card layout, stays inside dialog bounds, and updates settings cleanly.
+        tap(&mut rt, "tab-appearance");
+        rt.frame(0.25);
+        let glass_y_before = rect_of(&rt, "glass")[1];
+        tap(&mut rt, "text-scale-dropdown");
+        rt.frame(0.25);
+        let glass_y_after = rect_of(&rt, "glass")[1];
+        assert!(
+            (glass_y_after - glass_y_before).abs() < 0.5,
+            "floating dropdown popover must not stretch or shift cards underneath: before={glass_y_before} after={glass_y_after}"
+        );
+        tap(&mut rt, "text-scale-dropdown");
+        rt.frame(0.2);
+
+        // 2b. Verify PS5 / Apple Liquid Glass lead-trail elastic stretch on selection travel.
+        let nav_rest_h = rect_of(&rt, "settings-nav-active")[3];
+        let scheme_rest_w = rect_of(&rt, "scheme-active")[2];
+        let (sc_x, sc_y) = rt.find("scheme-2").unwrap();
+        rt.pointer_down(sc_x, sc_y);
+        rt.pointer_up(sc_x, sc_y);
+        rt.frame(0.06);
+        let scheme_mid_w = rect_of(&rt, "scheme-active")[2];
+        assert!(
+            scheme_mid_w > scheme_rest_w + 4.0,
+            "segmented pill should stretch horizontally mid-flight: rest={scheme_rest_w} mid={scheme_mid_w}"
+        );
+        rt.frame(0.6);
+        let (about_x, about_y) = rt.find("tab-about").unwrap();
+        rt.pointer_down(about_x, about_y);
+        rt.pointer_up(about_x, about_y);
+        rt.frame(0.05);
+        let nav_mid_h = rect_of(&rt, "settings-nav-active")[3];
+        assert!(
+            nav_mid_h > nav_rest_h + 4.0,
+            "sidebar selection pill should stretch vertically mid-flight: rest={nav_rest_h} mid={nav_mid_h}"
+        );
+        rt.frame(0.6);
+
+        let dialog_rect = rect_of(&rt, "settings-dialog");
+        let dialog_bottom = dialog_rect[1] + dialog_rect[3];
+        for (tab_key, group, option_idx) in [
+            ("tab-appearance", "text-scale", 2),
+            ("tab-island", "delay", 2),
+            ("tab-playback", "order", 1),
+            ("tab-playback", "jump", 2),
+            ("tab-playback", "volstep", 2),
+            ("tab-playback", "eq-scope-mode", 1),
+        ] {
+            tap(&mut rt, tab_key);
+            rt.frame(0.25);
+            let trigger_key = format!("{group}-dropdown");
+            let menu_key = format!("{group}-menu");
+            let opt_key = format!("{group}-{option_idx}");
+            tap(&mut rt, &trigger_key);
+            rt.frame(0.35);
+            let menu_rect = rect_of(&rt, &menu_key);
+            assert!(
+                menu_rect[1] >= dialog_rect[1] && menu_rect[1] + menu_rect[3] <= dialog_bottom + 2.,
+                "{menu_key} should float cleanly inside dialog bounds: menu={menu_rect:?} dialog={dialog_rect:?}"
+            );
+            tap(&mut rt, &opt_key);
+            rt.frame(0.2);
+            assert!(
+                rt.find(&menu_key).is_none(),
+                "{menu_key} must close after selecting an option"
+            );
+        }
+
+        // 3. During playback, scrolling inside Settings scrolls the modal without changing volume,
+        //    and scrolling on the scrim outside does not leak through to video volume.
+        let mut vrt = fixture((992., 558.));
+        vrt.state.media.volume = 60.;
+        vrt.frame(0.25);
+        vrt.key(Key::Function(2).into());
+        vrt.frame(0.35);
+        tap(&mut vrt, "tab-playback");
+        vrt.frame(0.25);
+        let v_host = rect_of(&vrt, "settings-scroll-host");
+        let v_before = rect_of(&vrt, "order-dropdown")[1];
+        vrt.wheel_event(
+            rune::WheelEvent::new(0., -200.)
+                .at(v_host[0] + v_host[2] * 0.5, v_host[1] + v_host[3] * 0.5)
+                .notch(true),
+        );
+        vrt.frame(0.25);
+        let v_after = rect_of(&vrt, "order-dropdown")[1];
+        assert!(v_after < v_before - 20., "in-playback Settings must scroll smoothly");
+        assert_eq!(vrt.state.media.volume, 60., "scrolling Settings must not alter video volume");
+        let v_dialog = rect_of(&vrt, "settings-dialog");
+        vrt.wheel_event(
+            rune::WheelEvent::new(0., 120.)
+                .at(v_dialog[0] * 0.5, 280.)
+                .notch(true),
+        );
+        vrt.frame(0.15);
+        assert_eq!(vrt.state.media.volume, 60., "scrim must isolate background video volume");
+    }
+
+    #[test]
+    fn voice_wave_fills_only_the_search_field_and_releases_it_on_cancel() {
+        use crate::voice::{VoiceInstallState, VoiceSessionState, VoiceTarget};
+        for size in [(992., 558.), (400., 280.)] {
+            let mut s = Player::new(None);
+            s.voice.install = VoiceInstallState::Installed { version: "test".into() };
+            s.settings.experimental_mode = true;
+            s.settings.voice_input_enabled = true;
+            s.settings.motion = true;
+            s.home_search = rune::TextEdit::new("保留这段输入");
+            let mut rt = window(s, size);
+            let rect = |rt: &Runtime<Player>, key: &str| {
+                rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap_or_else(|| panic!("missing {key}")).rect
+            };
+            rt.frame(0.5);
+            let button = rect(&rt, "home-voice-btn");
+            let recent = rect(&rt, "tab-recent");
+            assert_eq!(button[1..], recent[1..]);
+            assert!(rt.find("dictation-wave").is_none());
+            rt.update(|s, _| {
+                s.voice.session = VoiceSessionState::Recording { target: VoiceTarget::HomeSearch };
+            });
+            for _ in 0..24 {
+                rt.frame(0.03);
+            }
+            let field = rect(&rt, "home-search-box");
+            let trace = rect(&rt, "dictation-wave");
+            let divider = rect(&rt, "home-action-divider");
+            let expanded_btn = rect(&rt, "home-voice-btn");
+            assert_eq!(trace, field, "rim aura should hug the full search capsule perimeter");
+            assert!(
+                expanded_btn[2] > button[2] + 15.,
+                "voice button itself should bloom smoothly into a waveform pill: idle={button:?} expanded={expanded_btn:?}"
+            );
+            assert!(
+                expanded_btn[0] + expanded_btn[2] <= divider[0] + 1.,
+                "expanded voice pill must stay cleanly inside the search zone left of the divider"
+            );
+            assert_eq!(rect(&rt, "tab-recent"), recent);
+            tap(&mut rt, "home-voice-btn");
+            assert!(rt.state.voice.is_transcribing());
+            assert!(rt.find("dictation-wave").is_some());
+            rt.key(Key::Escape.into());
+            for _ in 0..36 {
+                rt.frame(0.03);
+            }
+            assert!(!rt.state.voice.is_busy());
+            assert_eq!(rt.state.home_search.text, "保留这段输入");
+            assert!(rt.find("dictation-wave").is_none());
+            assert_eq!(rect(&rt, "home-voice-btn"), button);
+        }
+    }
+
+    #[test]
+    fn offline_live_search_revises_partial_text_and_filters_by_final_title() {
+        use crate::voice::{VoiceInstallState, VoiceSessionState, VoiceTarget};
+        for size in [(992., 558.), (520., 380.)] {
+            let mut s = Player::new(None);
+            s.ready = true;
+            s.library.record_recent("海边日落.mp4".as_ref(), 0., 60.);
+            s.library.record_recent("海边清晨.mp4".as_ref(), 0., 60.);
+            s.voice.install = VoiceInstallState::Installed { version: "0.1.3".into() };
+            s.settings.experimental_mode = true;
+            s.settings.voice_input_enabled = true;
+            let target = VoiceTarget::HomeSearch;
+            s.voice.session = VoiceSessionState::Recording { target };
+            s.voice_pre_text = Some((target, String::new()));
+            let mut rt = window(s, size);
+            for (i, phrase) in ["搜", "搜索海", "搜索海边", "搜索海边日落。"].into_iter().enumerate() {
+                rt.update(move |s, tx| {
+                    s.voice.simulate_result(target, phrase, i != 3);
+                    s.poll(1. + i as f64, tx);
+                });
+                rt.frame(0.15);
+                if i < 3 {
+                    assert_eq!(rt.state.home_search.text, phrase);
+                    assert!(rt.find("home-no-results").is_none());
+                    assert!(rt.find("home-omni-results").is_none());
+                }
+            }
+            assert_eq!(rt.state.home_search.text, "海边日落");
+            assert!(!rt.state.voice.is_busy());
+            assert!(rt.find("omni-hit-0").is_some());
+            assert!(rt.find("omni-hit-1").is_none());
+        }
+    }
+
+    #[test]
+    fn voice_escape_in_music_island_keeps_the_search_open() {
+        use crate::voice::{VoiceInstallState, VoiceSessionState, VoiceTarget};
+        let mut s = Player::new(None);
+        s.media.phase = ktp_core::Phase::Paused;
+        s.media.file = Some(std::path::Path::new("song.flac").into());
+        s.mini_mode = crate::MiniMode::AudioIsland;
+        s.island.audio_island_search_open = true;
+        s.voice.install = VoiceInstallState::Installed { version: "test".into() };
+        s.settings.experimental_mode = true;
+        s.settings.voice_input_enabled = true;
+        s.settings.motion = false;
+        s.voice.session = VoiceSessionState::Recording { target: VoiceTarget::AudioIslandSearch };
+
+        let mut rt = window(s, (680., 380.));
+        rt.frame(0.1);
+        assert!(rt.find("dictation-wave").is_some());
+        tap(&mut rt, "audio-island-voice");
+        assert!(rt.state.voice.is_transcribing());
+        // The independent overlay doesn't have the main window's keyboard handler.
+        rt.update(|s, _| {
+            s.voice_pre_text = Some((VoiceTarget::AudioIslandSearch, "之前的查询".into()));
+            s.island.audio_island_search = rune::TextEdit::new("还未说完");
+        });
+        rt.on_key = None;
+        rt.key(Key::Escape.into());
+        rt.frame(0.05);
+        assert!(!rt.state.voice.is_busy());
+        assert!(rt.find("dictation-wave").is_none());
+        assert!(rt.find("audio-island-search").is_some());
+        assert_eq!(rt.state.island.audio_island_search.text, "之前的查询");
+    }
+
+    #[test]
+    fn experimental_voice_input_lifecycle_config_and_search_bar_pinning() {
+        let mut s = Player::new(None);
+        s.settings.experimental_mode = true;
+        let mut rt = window(s, (992., 558.));
+        rt.frame(0.2);
+        assert!(
+            rt.find("home-voice-btn").is_none(),
+            "voice button must not appear before the experimental module is installed & enabled"
+        );
+
+        // Open Settings -> Experimental: old placeholder BackgroundPlayback is gone;
+        // Voice Input module card offers Download + Local Import.
+        tap(&mut rt, "settings");
+        rt.frame(0.25);
+        tap(&mut rt, "tab-experimental");
+        rt.frame(0.25);
+        assert!(rt.find("experimental-page").is_some());
+        assert!(rt.find("experimental-banner").is_some());
+        assert!(rt.find("background-playback").is_none());
+        assert!(rt.find("voice-input-card").is_some());
+        assert!(rt.find("voice-download-btn").is_some());
+        assert!(rt.find("voice-import-btn").is_some());
+        assert!(rt.find("voice-api-config-panel").is_none());
+
+        // Simulate module installation and toggle Voice Input ON.
+        rt.update(|s, tx| {
+            s.voice.install = crate::voice::VoiceInstallState::Installed {
+                version: "0.1.0".into(),
+            };
+            tx.animated();
+        });
+        rt.frame(0.2);
+        assert!(rt.find("voice-input-toggle").is_some());
+        assert!(rt.find("voice-uninstall-btn").is_some());
+        tap(&mut rt, "voice-input-toggle");
+        rt.frame(0.25);
+        assert!(rt.state.settings.voice_input_enabled);
+        assert!(rt.find("voice-api-config-panel").is_some());
+        assert!(rt.find("voice-api-endpoint").is_none());
+        assert!(rt.state.voice.config.is_ready() && !rt.state.voice.config.use_api);
+        tap(&mut rt, "voice-api-mode");
+        rt.frame(0.25);
+        assert!(rt.find("voice-api-endpoint").is_some());
+        assert!(rt.find("voice-api-key").is_some());
+        assert!(rt.find("voice-api-model").is_some());
+        assert!(rt.find("voice-test-btn").is_some());
+
+        // Universal 3-field BYOK panel has no vendor preset clutter and accepts any API directly.
+        assert!(rt.find("voice-preset-gemini").is_none());
+        assert!(rt.find("voice-preset-openai").is_none());
+        tap(&mut rt, "voice-api-endpoint");
+        rt.key(Key::Text("https://open.bigmodel.cn/api/paas/v4/audio/transcriptions".into()).into());
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.voice.config.endpoint,
+            "https://open.bigmodel.cn/api/paas/v4/audio/transcriptions"
+        );
+
+        rt.update(|s, tx| {
+            s.settings_ui.voice_endpoint = rune::TextEdit::new("https://api.deepseek.com");
+            s.sync_voice_config_from_inputs(tx);
+        });
+        rt.frame(0.2);
+        assert!(rt.find("voice-deepseek-hint").is_some());
+        assert!(rt.find("voice-api-model").is_none());
+
+        // Close Settings -> voice button is now fixed inside the Home search bar!
+        rt.key(Key::Escape.into());
+        rt.frame(0.25);
+        assert!(!rt.state.settings_ui.is_open());
+        assert!(
+            rt.find("home-voice-btn").is_some(),
+            "voice button must be fixed inside home-search-box once enabled"
+        );
+
+        // Clicking voice button without an API key opens Settings -> Experimental directly.
+        tap(&mut rt, "home-voice-btn");
+        rt.frame(0.25);
+        assert!(
+            rt.state.settings_ui.is_open()
+                && rt.state.settings_ui.tab == crate::SettingsTab::Experimental
+        );
+
+        // Desktop Music Island search bar also displays the voice button when enabled.
+        let mut ms = Player::new(None);
+        ms.media.phase = ktp_core::Phase::Playing;
+        ms.media.duration = 210.;
+        ms.media.time = 45.;
+        ms.media.file = Some(std::path::Path::new("song.flac").into());
+        ms.voice.install = crate::voice::VoiceInstallState::Installed {
+            version: "0.1.0".into(),
+        };
+        ms.settings.experimental_mode = true;
+        ms.settings.voice_input_enabled = true;
+        ms.mini_mode = crate::MiniMode::AudioIsland;
+        ms.island.audio_island_search_open = true;
+        let mut mrt = window(ms, (680., 380.));
+        mrt.frame(0.3);
+        assert!(
+            mrt.find("audio-island-voice").is_some(),
+            "Desktop Music Island search bar should show fixed voice button when enabled"
+        );
+
+        // Uninstalling cleans up state, disables toggle, and removes the search bar voice button.
+        tap(&mut rt, "voice-uninstall-btn");
+        rt.frame(0.25);
+        assert!(!rt.state.voice.is_installed());
+        assert!(!rt.state.settings.voice_input_enabled);
+        assert!(rt.find("voice-download-btn").is_some());
+        rt.key(Key::Escape.into());
+        rt.frame(0.25);
+        assert!(
+            rt.find("home-voice-btn").is_none(),
+            "voice button must vanish cleanly after uninstalling module"
+        );
+    }
+
+    #[test]
+    fn smoke_v015_rc1_mic_dropdown_and_core_flows() {
+        let mut s = Player::new(None);
+        s.ready = true;
+        s.settings.motion = false;
+        s.settings.experimental_mode = true;
+        s.settings.voice_input_enabled = true;
+        s.voice.mic_devices = vec![
+            "麦克风阵列 (Pico Streaming Speaker)".into(),
+            "麦克风 (PicoStreamingMicrophone)".into(),
+            "麦克风阵列 (2- Realtek(R) Audio)".into(),
+        ];
+        s.library.record_recent("周杰伦 - Mojito.flac".as_ref(), 18., 195.);
+        s.library.playlists.push(crate::library::Playlist {
+            name: "最爱单曲".into(),
+            folders: Vec::new(),
+            files: vec![std::path::PathBuf::from("林俊杰 - Always Online.flac")],
+        });
+        s.library.playlist_items.push(vec![crate::library::PlaylistMedia {
+            path: std::path::PathBuf::from("林俊杰 - Always Online.flac"),
+            name: "林俊杰 - Always Online.flac".into(),
+            size: 12_400_000,
+            is_stream: false,
+        }]);
+
+        // 1. Cached OmniCatalog reuses identical Arc across repeated overlay snapshots (zero re-clone).
+        let snap1 = AudioIslandSnapshot::from_player(&s);
+        let snap2 = AudioIslandSnapshot::from_player(&s);
+        assert!(
+            std::sync::Arc::ptr_eq(&snap1.search_catalog, &snap2.search_catalog),
+            "unchanged library must reuse cached OmniCatalog Arc without deep cloning"
+        );
+
+        let mut rt = window(s, (1040., 640.));
+        rt.frame(0.1);
+
+        // 2. Open Settings -> Experimental and verify compact mic dropdown replaces stacked buttons.
+        rt.update(|s, tx| s.open_settings(crate::SettingsTab::Experimental, tx));
+        rt.frame(0.15);
+        assert!(rt.find("voice-mic-dropdown").is_some(), "mic dropdown trigger must exist");
+        assert!(rt.find("voice-mic-opt-0").is_none(), "old stacked mic buttons must be gone");
+        assert!(rt.find("voice-mic-menu").is_none(), "mic popover starts closed");
+
+        // Open mic dropdown popover, select Realtek mic, verify persisted selection & close.
+        tap(&mut rt, "voice-mic-dropdown");
+        rt.frame(0.15);
+        assert!(rt.find("voice-mic-menu").is_some(), "mic dropdown popover must open");
+        assert!(rt.find("voice-mic-3").is_some(), "Realtek mic option must be listed");
+        tap(&mut rt, "voice-mic-3");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.voice.config.mic_device,
+            "麦克风阵列 (2- Realtek(R) Audio)"
+        );
+        assert!(rt.find("voice-mic-menu").is_none(), "selecting a mic must close the popover");
+
+        // Close Settings via Esc cleanly.
+        rt.key(Key::Escape.into());
+        rt.frame(0.15);
+        assert!(!rt.state.settings_ui.is_open());
+
+        // 3. Home Search Everything finds cross-playlist media and Settings items cleanly.
+        rt.update(|s, tx| {
+            s.home_search = rune::TextEdit::new("Always Online");
+            tx.animated();
+        });
+        rt.frame(0.15);
+        assert!(rt.find("omni-hit-0").is_some(), "Everything Search must find playlist track");
+
+        rt.update(|s, tx| {
+            s.home_search = rune::TextEdit::new("液态玻璃");
+            tx.animated();
+        });
+        rt.frame(0.15);
+        assert!(rt.find("omni-hit-0").is_some(), "Everything Search must find Liquid Glass setting");
+
+        // 4. Clearing search and opening Recent / Playlist / New Playlist drawers stays clean.
+        rt.update(|s, tx| {
+            s.home_search = rune::TextEdit::default();
+            s.open_home_drawer(crate::HomeDrawer::Recent, tx);
+        });
+        rt.frame(0.15);
+        assert_eq!(rt.state.home_drawer, Some(crate::HomeDrawer::Recent));
+
+        rt.update(|s, tx| s.open_home_drawer(crate::HomeDrawer::NewPlaylist, tx));
+        rt.frame(0.15);
+        assert_eq!(rt.state.home_drawer, Some(crate::HomeDrawer::NewPlaylist));
+    }
+
+    #[test]
+    fn update_island_liquid_glass_rim_flow_covers_stable_and_rc_channels() {
+        let mut s = Player::new(None);
+        s.ready = true;
+        s.settings.glass = true;
+        s.settings.motion = true;
+        s.updater.set_preview_release(
+            crate::updater::ReleaseInfo {
+                tag: "v0.1.5-rc1".into(),
+                title: "Player Land v0.1.5-rc1 · 候选发布版".into(),
+                notes: "## 候选版亮点\n- Liquid Glass 液态玻璃与流光更新岛\n- 一切皆可搜与实验性离线语音听写".into(),
+                url: "https://github.com/zhangyuzhangyu233/Player-Land/releases/tag/v0.1.5-rc1".into(),
+                download_url: Some(
+                    "https://github.com/zhangyuzhangyu233/Player-Land/releases/download/v0.1.5-rc1/PlayerLand-0.1.5-rc1-Windows-x64-Portable.zip".into(),
+                ),
+                asset_name: Some("PlayerLand-0.1.5-rc1-Windows-x64-Portable.zip".into()),
+                published_at: Some("2026-12-27".into()),
+                is_prerelease: true,
+                is_patch: false,
+                revision_stamp: None,
+            },
+            false,
+        );
+        let mut rt = window(s, (992., 558.));
+        rt.frame(0.25);
+
+        // Collapsed RC Update Island mounts Liquid Glass + orbital rim flow layer.
+        assert!(rt.find("update-island").is_some(), "update island must render");
+        assert!(
+            rt.find("update-liquid-glass").is_some(),
+            "update island must carry Liquid Glass layer"
+        );
+        assert!(
+            rt.find("update-rim-flow").is_some(),
+            "update island must carry Liquid Glass orbital rim flow shader"
+        );
+        assert!(rt.find("update-island-pill-body").is_some());
+
+        // Clicking expands continuously into changelog card while keeping both glass & rim layers.
+        tap(&mut rt, "update-island");
+        rt.frame(0.35);
+        assert!(rt.state.updater.expanded);
+        assert!(rt.find("update-island-card-body").is_some());
+        assert!(rt.find("update-liquid-glass").is_some());
+        assert!(rt.find("update-rim-flow").is_some());
+
+        // Simulate active in-app download progress.
+        rt.update(|s, tx| {
+            s.updater.set_preview_download(crate::updater::DownloadState::Downloading {
+                downloaded: 24 * 1024 * 1024,
+                total: Some(60 * 1024 * 1024),
+            });
+            tx.animated();
+        });
+        rt.frame(0.15);
+        assert!(rt.find("update-rim-flow").is_some());
+    }
+
+    #[test]
+    fn experimental_mode_hidden_by_default_unlocks_via_about_5_taps_and_exits_cleanly() {
+        let mut s = Player::new(None);
+        s.ready = true;
+        s.settings.motion = false;
+        let mut rt = window(s, (992., 558.));
+        rt.frame(0.15);
+
+        // By default, Experimental tab is hidden and omitted from Everything Search.
+        tap(&mut rt, "settings");
+        rt.frame(0.15);
+        assert!(
+            rt.find("tab-experimental").is_none(),
+            "Experimental tab must be hidden by default"
+        );
+        assert!(
+            appearance::search_settings("语音", false).is_empty(),
+            "Experimental settings must stay hidden from search while locked"
+        );
+
+        // Navigate to About and tap the version badge 5 times to trigger the consent modal.
+        tap(&mut rt, "tab-about");
+        rt.frame(0.15);
+        assert!(rt.find("about-version-trigger").is_some());
+        for _ in 0..5 {
+            tap(&mut rt, "about-version-trigger");
+            rt.frame(0.15);
+        }
+        assert!(rt.state.settings_ui.exp_unlock_modal);
+        assert!(rt.find("exp-unlock-modal").is_some());
+        assert!(
+            rt.find("exp-unlock-confirm-locked").is_some(),
+            "confirm button must be locked during 5s reading countdown"
+        );
+        assert!(rt.find("exp-unlock-confirm").is_none());
+
+        // Attempting to confirm early must be ignored.
+        rt.update(|s, tx| s.enable_experimental_mode(tx));
+        assert!(!rt.state.settings.experimental_mode);
+
+        // Advance real runtime clock past 5s reading period -> confirm button unlocks!
+        for _ in 0..27 {
+            rt.frame(0.2);
+        }
+        assert!(rt.find("exp-unlock-confirm").is_some());
+        tap(&mut rt, "exp-unlock-confirm");
+        rt.frame(0.15);
+
+        assert!(rt.state.settings.experimental_mode);
+        assert!(!rt.state.settings_ui.exp_unlock_modal);
+        assert_eq!(rt.state.settings_ui.tab, crate::SettingsTab::Experimental);
+        assert!(rt.find("tab-experimental").is_some());
+        assert!(rt.find("exp-exit-btn").is_some());
+        assert!(
+            !appearance::search_settings("语音", true).is_empty(),
+            "Experimental settings must appear in search once unlocked"
+        );
+
+        // Seed a prerelease update, then exit experimental mode -> clears RC update & hides tab again.
+        rt.update(|s, _| {
+            s.updater.set_preview_release(
+                crate::updater::ReleaseInfo {
+                    tag: "v0.1.5-rc1".into(),
+                    title: "v0.1.5-rc1".into(),
+                    notes: String::new(),
+                    url: crate::updater::RELEASES_PAGE_URL.into(),
+                    download_url: None,
+                    asset_name: None,
+                    published_at: None,
+                    is_prerelease: true,
+                    is_patch: false,
+                    revision_stamp: None,
+                },
+                false,
+            );
+        });
+        tap(&mut rt, "exp-exit-btn");
+        rt.frame(0.15);
+        assert!(!rt.state.settings.experimental_mode);
+        assert!(!rt.state.settings.voice_input_enabled);
+        assert!(rt.state.updater.available().is_none());
+        assert!(rt.find("tab-experimental").is_none());
+        assert_eq!(rt.state.settings_ui.tab, crate::SettingsTab::Appearance);
+    }
+
+    #[test]
+    fn voice_dictation_auto_pauses_and_resumes_active_playback() {
+        use crate::voice::{VoiceSessionState, VoiceTarget};
+        let mut s = Player::new(None);
+        s.ready = true;
+        s.settings.experimental_mode = true;
+        s.settings.voice_input_enabled = true;
+        s.media.file = Some(std::path::Path::new("song.flac").into());
+        s.media.phase = ktp_core::Phase::Playing;
+        let mut rt = window(s, (992., 558.));
+        rt.frame(0.1);
+
+        // Starting dictation while playing marks `voice_paused_playback` (sending TogglePause).
+        rt.update(|s, tx| {
+            s.toggle_voice_dictation(VoiceTarget::HomeSearch, tx);
+        });
+        assert!(rt.state.voice_paused_playback);
+
+        // Cancelling dictation clears `voice_paused_playback` and resumes playback.
+        rt.update(|s, tx| {
+            s.media.phase = ktp_core::Phase::Paused;
+            s.voice.session = VoiceSessionState::Recording {
+                target: VoiceTarget::HomeSearch,
+            };
+            s.cancel_voice_dictation(tx);
+        });
+        assert!(!rt.state.voice_paused_playback);
+
+        // Starting dictation when media was ALREADY paused must NOT mark `voice_paused_playback`.
+        rt.update(|s, tx| {
+            s.media.phase = ktp_core::Phase::Paused;
+            s.toggle_voice_dictation(VoiceTarget::HomeSearch, tx);
+        });
+        assert!(!rt.state.voice_paused_playback);
+        rt.update(|s, tx| s.cancel_voice_dictation(tx));
+    }
+
+    #[test]
+    fn liquid_glass_context_menu_covers_stage_media_playlist_and_pip_with_edge_clamping() {
+        // 1. Stage context menu: edge-flipped placement + inline speed pill + Esc dismiss.
+        let mut rt = fixture((992., 558.));
+        rt.frame(0.15);
+        rt.update(|s, tx| {
+            s.open_context_menu(960., 540., ContextMenuKind::Stage, tx);
+        });
+        rt.frame(0.2);
+        let menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("context-menu"))
+            .expect("stage context menu must mount");
+        assert!(menu.rect[0] + menu.rect[2] <= 992., "menu must stay inside right edge");
+        assert!(menu.rect[1] + menu.rect[3] <= 558., "menu must stay inside bottom edge");
+        assert!(rt.find("ctx-speed-strip").is_some(), "inline speed strip must render on stage");
+        assert!(rt.find("ctx-toggle-play").is_some());
+        assert!(rt.find("ctx-equalizer").is_some());
+        tap(&mut rt, "ctx-speed-3"); // 1.5x
+        rt.frame(0.15);
+        assert!(rt.state.context_menu.is_none(), "clicking an action closes the menu");
+        assert!((rt.state.media.speed - 1.5).abs() < 0.05);
+
+        // 2. Media context menu on Recent item: remove from recent works cleanly.
+        let mut hs = Player::new(None);
+        hs.ready = true;
+        hs.library.record_recent("海边日落.mp4".as_ref(), 12., 120.);
+        let mut hrt = window(hs, (992., 558.));
+        hrt.frame(0.1);
+        hrt.update(|s, tx| {
+            s.open_context_menu(
+                240.,
+                220.,
+                ContextMenuKind::Media {
+                    path: std::path::PathBuf::from("海边日落.mp4"),
+                    playlist_idx: None,
+                    is_recent: true,
+                },
+                tx,
+            );
+        });
+        hrt.frame(0.15);
+        assert!(hrt.find("ctx-media-play").is_some());
+        assert!(hrt.find("ctx-media-remove-recent").is_some());
+        tap(&mut hrt, "ctx-media-remove-recent");
+        hrt.frame(0.15);
+        assert!(hrt.state.library.recent.is_empty());
+        assert!(hrt.state.context_menu.is_none());
+
+        // 3. Playlist context menu: Esc dismisses cleanly.
+        hrt.update(|s, tx| {
+            s.open_context_menu(
+                300.,
+                260.,
+                ContextMenuKind::Playlist {
+                    index: 0,
+                    name: "最爱电影".into(),
+                },
+                tx,
+            );
+        });
+        hrt.frame(0.15);
+        assert!(hrt.find("ctx-pl-edit").is_some());
+        assert!(hrt.find("ctx-pl-delete").is_some());
+        hrt.key(Key::Escape.into());
+        hrt.frame(0.15);
+        assert!(hrt.state.context_menu.is_none());
+
+        // 4. PiP context menu renders compact 4-item actions.
+        rt.update(|s, tx| {
+            s.pip = true;
+            s.open_context_menu(120., 80., ContextMenuKind::Pip, tx);
+        });
+        rt.frame(0.15);
+        assert!(rt.find("ctx-pip-restore").is_some());
+        assert!(rt.find("ctx-pip-mute").is_some());
+        assert!(rt.find("ctx-pip-stop").is_some());
     }
 }

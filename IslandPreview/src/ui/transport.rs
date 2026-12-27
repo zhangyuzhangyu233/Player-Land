@@ -1,5 +1,13 @@
 use super::*;
-use rune::{AnimExt, Drag, LineCap, Phase, Shape, Spring, canvas};
+use rune::{AnimExt, Drag, ElementShader, Phase, ShaderSpec, Spring};
+use std::sync::LazyLock;
+
+static VOL_FLOW_SHADER: LazyLock<ShaderSpec> =
+    LazyLock::new(|| ShaderSpec::new(include_str!("vol_flow.wgsl")));
+
+pub(super) fn vol_flow_shader_spec() -> ShaderSpec {
+    VOL_FLOW_SHADER.clone()
+}
 
 fn delay(theme: Theme, seconds: f32) -> f32 {
     if theme.motion { seconds } else { 0. }
@@ -16,8 +24,12 @@ fn height(width: f32) -> f32 {
     if width < COMPACT { 82. } else { 90. }
 }
 
+pub(crate) fn dock_top_for_width(dock_w: f32, h: f32) -> f32 {
+    h - height(dock_w) - (h * 0.045).clamp(12., 36.)
+}
+
 pub(crate) fn dock_top(w: f32, h: f32) -> f32 {
-    h - height(width(w)) - (h * 0.045).clamp(12., 36.)
+    dock_top_for_width(width(w), h)
 }
 
 pub(crate) fn mini_top(w: f32, h: f32) -> f32 {
@@ -25,7 +37,17 @@ pub(crate) fn mini_top(w: f32, h: f32) -> f32 {
 }
 
 // Keep a 30-point target even when the rail looks like a fine line.
-fn rail(key: &'static str, width: f32, value: f64, accent: Color, thick: bool) -> El {
+// Apple HIG Liquid Glass ("Controls"): while actively scrubbing, the seek thumb morphs into
+// a transient crystal Liquid Glass droplet lens that refracts and magnifies the track below.
+fn rail(
+    key: &'static str,
+    width: f32,
+    value: f64,
+    accent: Color,
+    thick: bool,
+    scrubbing: bool,
+    theme: Theme,
+) -> El {
     const KNOB: f32 = 12.;
     let bar_h = if thick { 4. } else { 3. };
     let bar_y = 15. - bar_h * 0.5;
@@ -37,6 +59,45 @@ fn rail(key: &'static str, width: f32, value: f64, accent: Color, thick: bool) -
             .fill(color)
     };
 
+    let knob = if scrubbing && theme.glass {
+        let lens_w = 26.0_f32;
+        let lens_h = 16.0_f32;
+        let cx = x + KNOB * 0.5;
+        let lx = (cx - lens_w * 0.5).clamp(0., (width - lens_w).max(0.));
+        let ly = 15. - lens_h * 0.5;
+        let mut drop_el = el()
+            .key("seek-lens-droplet")
+            .size(lens_w, lens_h)
+            .absolute(lx, ly)
+            .radius(lens_h * 0.5)
+            .shadow(3., 10., Color::BLACK.alpha(0.32))
+            .child(liquid_glass_layer(
+                lens_w,
+                lens_h,
+                lens_h * 0.5,
+                GlassMode::LensDroplet,
+                None,
+                theme,
+                None,
+            ));
+        if theme.motion {
+            drop_el = drop_el
+                .transition(Transition::scale(0.65).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::Spring(Spring::new(0.24, 0.22)),
+                    Curve::tween(0.10, Easing::EASE_OUT),
+                );
+        }
+        drop_el
+    } else {
+        el().size(KNOB, KNOB)
+            .absolute(x, 15. - KNOB / 2.)
+            .radius(KNOB / 2.)
+            .fill(if thick { white() } else { accent })
+            .group_opacity(0., 1.)
+            .shadow(1., 5., Color::BLACK.alpha(0.28))
+    };
+
     el().key(key)
         .role("slider")
         .label("播放进度")
@@ -45,14 +106,7 @@ fn rail(key: &'static str, width: f32, value: f64, accent: Color, thick: bool) -
         .hover_group()
         .child(line(width, white().alpha(0.26)).group_fill(white().alpha(0.42)))
         .child(line(x + KNOB / 2., accent).key("played"))
-        .child(
-            el().size(KNOB, KNOB)
-                .absolute(x, 15. - KNOB / 2.)
-                .radius(KNOB / 2.)
-                .fill(if thick { white() } else { accent })
-                .group_opacity(0., 1.)
-                .shadow(1., 5., Color::BLACK.alpha(0.28)),
-        )
+        .child(knob)
 }
 
 fn timeline(s: &Player, w: f32, compact: bool, theme: Theme) -> El {
@@ -87,6 +141,8 @@ fn timeline(s: &Player, w: f32, compact: bool, theme: Theme) -> El {
         if dur > 0. { cur / dur } else { 0. },
         accent,
         audio,
+        s.scrub.is_some(),
+        theme,
     )
     .on_drag(move |s: &mut Player, d: &mut Drag, tx| {
         if dur <= 0. {
@@ -211,23 +267,41 @@ fn timeline(s: &Player, w: f32, compact: bool, theme: Theme) -> El {
             } else {
                 white().alpha(0.14)
             };
-            bar = bar.child(floating(
-                el().key("preview")
-                    .absolute(
-                        (x - bubble / 2.).clamp(0., (track - bubble).max(0.)),
-                        -(bubble_h + 8.),
+            let mut preview_el = el()
+                .key("preview")
+                .absolute(
+                    (x - bubble / 2.).clamp(0., (track - bubble).max(0.)),
+                    -(bubble_h + 8.),
+                )
+                .size(bubble, bubble_h)
+                .center()
+                .radius(9.)
+                .shadow(4., 14., Color::BLACK.alpha(0.30));
+            if theme.glass {
+                preview_el = preview_el.child(
+                    liquid_glass_layer(
+                        bubble,
+                        bubble_h,
+                        9.,
+                        GlassMode::Island,
+                        None,
+                        theme,
+                        None,
                     )
-                    .size(bubble, bubble_h)
-                    .center()
-                    .fill(ink().alpha(0.95))
-                    .radius(9.)
-                    .border(1., border)
-                    .shadow(3., 12., Color::BLACK.alpha(0.2))
-                    .child(
-                        styled_text(title, style)
-                            .max_w((bubble - 12.).max(24.))
-                            .truncate_fade(),
-                    ),
+                    .key("preview-liquid-glass"),
+                );
+                if fine_tag.is_some() {
+                    preview_el = preview_el.border(1., accent.alpha(0.55));
+                }
+            } else {
+                preview_el = preview_el.fill(ink().alpha(0.95)).border(1., border);
+            }
+            bar = bar.child(floating(
+                preview_el.child(
+                    styled_text(title, style)
+                        .max_w((bubble - 12.).max(24.))
+                        .truncate_fade(),
+                ),
                 4.,
             ));
         }
@@ -263,7 +337,8 @@ fn timeline(s: &Player, w: f32, compact: bool, theme: Theme) -> El {
         ))
 }
 
-/// The music island and video dock use the same liquid level and end-stop rebound.
+/// Playback-Island-matched Liquid Glass volume fill: Void-and-Glass translucent crystal +
+/// exact-pt iridescent fiber-optic rim waveguide + sculpted meniscus edge (decoupled from rhythm).
 pub(super) fn volume_fill(
     key: &'static str,
     width: f32,
@@ -275,14 +350,22 @@ pub(super) fn volume_fill(
     let ratio = (level / 100.).clamp(0., 1.) as f32;
     let mag = stretch.abs();
     let fill_w = if ratio >= 0.995 { width + 24. } else { width * ratio };
-    let mut liquid = el()
-        .key(key)
-        .size(fill_w, height)
-        .absolute(0., 0.)
-        .gradient(
-            theme.accent.mix(white(), 0.12).alpha(0.62 + 0.12 * mag),
-            theme.accent.alpha(0.46 + 0.10 * mag),
+    let mut liquid = el().key(key).size(fill_w, height).absolute(0., 0.);
+    if theme.glass && fill_w > 0.5 {
+        let flow_gain = glass_compositor::current_flow_scale().clamp(0.45, 1.65);
+        liquid = liquid.shader(
+            ElementShader::new(&*VOL_FLOW_SHADER)
+                .uniform_color(palette::glow_rich(theme.accent))
+                .uniform_color(palette::glow_rich(theme.secondary))
+                .uniform_vec4([fill_w, height, ratio, mag])
+                .uniform_vec4([flow_gain, 0., 0., 0.]),
         );
+    } else if fill_w > 0.5 {
+        liquid = liquid.gradient(
+            theme.accent.mix(white(), 0.12).alpha(0.56 + 0.10 * mag),
+            theme.accent.alpha(0.42 + 0.08 * mag),
+        );
+    }
     if theme.motion {
         let spring = if mag > 1e-4 {
             Spring::new(0.14, 0.0)
@@ -296,11 +379,53 @@ pub(super) fn volume_fill(
     liquid
 }
 
-fn volume_silent(s: &Player) -> bool {
+/// Real `glisse_glass.wgsl` Liquid Glass capsule shell for volume pods — uses the exact same
+/// GPU backdrop refraction & iOS 26.1 Schlick-Fresnel specular rim as our Playback Island
+/// (zero CSS borders or plastic gradients!).
+pub(super) fn style_volume_pod(
+    base: El,
+    key: &'static str,
+    w: f32,
+    h: f32,
+    open: bool,
+    mag: f32,
+    accent: Color,
+    motion: Option<Curve>,
+    theme: Theme,
+) -> El {
+    if !theme.glass {
+        return base
+            .fill(white().alpha(if open { 0.08 } else { 0.065 }))
+            .border(
+                if open { 1.4 } else { 1. },
+                if open {
+                    accent.alpha(0.54 + 0.18 * mag)
+                } else {
+                    white().alpha(0.10)
+                },
+            );
+    }
+    // Mount our authentic GPU Liquid Glass crystal layer (Clear refraction + Schlick-Fresnel rim),
+    // matching how `dock` and `file_capsule` construct their optical glass shells.
+    base.child(
+        liquid_glass_layer(
+            w,
+            h,
+            h * 0.5,
+            GlassMode::Clear,
+            motion,
+            theme,
+            None,
+        )
+        .key(key),
+    )
+}
+
+pub(super) fn volume_silent(s: &Player) -> bool {
     s.media.muted || s.media.volume <= 0.5
 }
 
-fn volume_readout(s: &Player) -> String {
+pub(super) fn volume_readout(s: &Player) -> String {
     if volume_silent(s) {
         "静音".into()
     } else {
@@ -342,7 +467,7 @@ pub(super) fn dock_has_volume_pod(s: &Player, dock_width: f32) -> bool {
     }
 }
 
-const PILL_HEIGHT: f32 = 36.;
+pub(super) const PILL_HEIGHT: f32 = 36.;
 const VOLUME_MAX_W: f32 = 168.;
 const VOLUME_STRETCH_W: f32 = 16.;
 const VOLUME_STRETCH_X: f32 = 6.5;
@@ -458,17 +583,12 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
         |s, _| s.show(Panel::Equalizer),
     )
     .fill(active(Panel::Equalizer));
-    let chapters = button(
-        "chapters",
-        "播放队列与章节",
-        icon(&QUEUE, 21.).color(if s.panel == Some(Panel::Chapters) {
-            accent
-        } else {
-            white()
-        }),
-        |s, _| s.show(Panel::Chapters),
-    )
-    .fill(active(Panel::Chapters));
+    let dock_search = button(
+        "dock-search",
+        "一切皆可搜",
+        icon(&SEARCH, 20.).color(if s.omni_overlay { accent } else { white() }),
+        Player::open_omni_overlay,
+    );
     let order = button(
         "play-order",
         &format!("{} · 切换播放顺序  L", s.settings.play_order.label()),
@@ -534,7 +654,7 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
             theme,
             HoverGroup::TransportLeft,
             0.,
-            vec![(chapters, cell), (order, cell), (mute, cell)],
+            vec![(dock_search, cell), (order, cell), (mute, cell)],
         );
         group.absolute(pad, mid - 20.)
     } else {
@@ -559,7 +679,7 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
             center_order = Some(order);
             center_mirror = subs.take();
             right_items.push((eq_btn, cell));
-            right_items.push((chapters, cell));
+            right_items.push((dock_search, cell));
         } else {
             // Reserve space for both the resting clock and the fully stretched volume
             // slider so that hovering volume never moves the playback-order target.
@@ -575,7 +695,7 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
             if width >= 560. {
                 right_items.push((eq_btn, cell));
             }
-            right_items.push((chapters, cell));
+            right_items.push((dock_search, cell));
         }
         let clock_row = row()
             .h(20.)
@@ -798,21 +918,24 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
                     collapsed.transition(Transition::none()).mount_whole()
                 }
             };
-            let (pod_border_w, pod_border) = if vol_open {
-                (1.5, accent.alpha(if stretching { 0.72 } else { 0.54 }))
-            } else {
-                (1., white().alpha(0.10))
-            };
-            let mut pod = el()
-                .key("volume-pod")
-                .absolute(pod_x, pod_y)
-                .size(pod_w, pod_h)
-                .radius(pod_h / 2.)
-                .clip_rounded(pod_h / 2.)
-                .fill(white().alpha(if vol_open { 0.08 } else { 0.065 }))
-                .border(pod_border_w, pod_border)
-                .on_hover_change(Player::hover_volume)
-                .child(pod_body);
+            let pod_motion = theme.motion.then_some(Curve::Spring(pod_spring));
+            let mut pod = style_volume_pod(
+                el().key("volume-pod")
+                    .absolute(pod_x, pod_y)
+                    .size(pod_w, pod_h)
+                    .radius(pod_h / 2.)
+                    .clip_rounded(pod_h / 2.),
+                "volume-pod-glass",
+                pod_w,
+                pod_h,
+                vol_open,
+                mag,
+                accent,
+                pod_motion,
+                theme,
+            )
+            .on_hover_change(Player::hover_volume)
+            .child(pod_body);
             if theme.motion {
                 pod = pod.frame_motion(Curve::Spring(pod_spring));
             }
@@ -1103,41 +1226,14 @@ fn expanded_controls(s: &Player, width: f32, full: bool, theme: Theme) -> El {
     if theme.motion {
         controls
             .transition(Transition::opacity())
-            .transition_motion(Curve::tween(0.14, Easing::ENTER), Curve::linear(0.055))
-            .enter_delay(0.08)
+            .transition_motion(
+                Curve::tween(0.15, Easing::EASE_OUT),
+                Curve::tween(0.045, Easing::EASE_OUT),
+            )
+            .enter_delay(0.04)
     } else {
         controls.transition(Transition::none()).mount_whole()
     }
-}
-
-// Start at twelve o'clock. Rune trims the entire closed outline by distance,
-// so the progress moves at the same speed on the straight sides and both arcs.
-pub(super) fn outline_at(x: f32, y: f32, width: f32, height: f32, accent: Color) -> Shape {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    const STROKE: f32 = 2.;
-    if width <= STROKE || height <= STROKE {
-        return Shape::new();
-    }
-    let mid = height / 2.;
-    let r = (mid - STROKE / 2.).max(0.5);
-    const HALF_ARC_STEPS: usize = 24;
-    let mut points = Vec::with_capacity(2 * (HALF_ARC_STEPS + 1) + 1);
-    points.push([x + width / 2., y + STROKE / 2.]);
-    for (cx, start) in [(x + width - mid, -FRAC_PI_2), (x + mid, FRAC_PI_2)] {
-        for step in 0..=HALF_ARC_STEPS {
-            let (sin, cos) = (start + PI * step as f32 / HALF_ARC_STEPS as f32).sin_cos();
-            points.push([cx + r * cos, y + mid + r * sin]);
-        }
-    }
-    Shape::new().stroke_with(points, true, STROKE, LineCap::Round, accent)
-}
-
-pub(super) fn outline_for(width: f32, height: f32, accent: Color) -> Shape {
-    outline_at(0., 0., width, height, accent)
-}
-
-fn outline(width: f32, accent: Color) -> Shape {
-    outline_for(width, PILL_HEIGHT, accent)
 }
 
 pub(super) fn has_live_activity(s: &Player) -> bool {
@@ -1160,18 +1256,41 @@ pub(super) fn has_live_activity(s: &Player) -> bool {
     )
 }
 
+/// Allocates widths for `title` + `artist` inside `inner` without ever wasting dead whitespace:
+/// if either side fits within its share, all remaining width flows straight to the longer side.
+pub(super) fn split_title_artist_width(
+    title_w: f32,
+    artist_w: f32,
+    inner: f32,
+    min_part: f32,
+) -> (f32, f32) {
+    let min_p = min_part.min(inner * 0.5).max(1.);
+    if title_w + artist_w <= inner {
+        (title_w, artist_w)
+    } else if title_w <= inner * 0.58 {
+        let tw = title_w.max(min_p).min((inner - min_p).max(min_p));
+        (tw, (inner - tw).max(min_p))
+    } else if artist_w <= inner * 0.42 {
+        let aw = artist_w.max(min_p).min((inner - min_p).max(min_p));
+        ((inner - aw).max(min_p), aw)
+    } else {
+        let tw = (inner * 0.58).max(min_p).min((inner - min_p).max(min_p));
+        (tw, (inner - tw).max(min_p))
+    }
+}
+
 pub(super) fn has_expanded_live_activity(s: &Player, dock_width: f32) -> bool {
     match s.toast.as_ref().map(|(f, _)| f) {
+        Some(Feedback::Order(_) | Feedback::Jump(_)) => true,
+        Some(Feedback::Speed(_)) => s.sidebar_open(),
         Some(
-            Feedback::Order(_)
-            | Feedback::Jump(_)
-            | Feedback::Track { .. }
+            Feedback::Track { .. }
             | Feedback::FrameStep(_)
             | Feedback::Rotate(_)
             | Feedback::AbLoop(_)
             | Feedback::Pip(_),
-        ) => true,
-        Some(Feedback::Volume) => !dock_has_volume_pod(s, dock_width),
+        ) => !s.sidebar_open(),
+        Some(Feedback::Volume) => !s.sidebar_open() && !dock_has_volume_pod(s, dock_width),
         _ => false,
     }
 }
@@ -1653,7 +1772,6 @@ fn capsule(s: &Player, theme: Theme, dock_width: f32) -> MiniCapsule {
         pill_limit(dock_width)
     };
     let live = live_activity(s, theme, limit, None, false);
-    let show_ring = live.is_none() && s.media.duration > 0.;
     let cur = s.scrub.map_or(s.media.time, |sc| sc.time);
     let (width, height, dx, dy, stretching, elastic_snap, content) = if let Some(act) = live {
         (
@@ -1717,27 +1835,26 @@ fn capsule(s: &Player, theme: Theme, dock_width: f32) -> MiniCapsule {
                         )
                 } else {
                     let inner = (avail - 6.).max(28.);
-                    let aw = artist_full.min(inner * 0.42).max(28.);
-                    let tw = (inner - aw).max(28.);
+                    let (tw, aw) = split_title_artist_width(title_full, artist_full, inner, 28.);
+                    let mut title_el = text(song_title)
+                        .key("mini-name")
+                        .font(title_style)
+                        .color(white());
+                    if title_full > tw + 0.5 {
+                        title_el = title_el.max_w(tw).truncate_fade();
+                    }
+                    let mut artist_el = text(artist_txt)
+                        .key("mini-artist")
+                        .font(artist_style)
+                        .color(white().alpha(0.64));
+                    if artist_full > aw + 0.5 {
+                        artist_el = artist_el.max_w(aw).truncate_fade();
+                    }
                     row()
                         .gap(6.)
                         .center_y()
-                        .child(
-                            text(song_title)
-                                .key("mini-name")
-                                .font(title_style)
-                                .color(white())
-                                .max_w(tw)
-                                .truncate_fade(),
-                        )
-                        .child(
-                            text(artist_txt)
-                                .key("mini-artist")
-                                .font(artist_style)
-                                .color(white().alpha(0.64))
-                                .max_w(aw)
-                                .truncate_fade(),
-                        )
+                        .child(title_el)
+                        .child(artist_el)
                 };
                 (width, label_row)
             } else {
@@ -1784,8 +1901,10 @@ fn capsule(s: &Player, theme: Theme, dock_width: f32) -> MiniCapsule {
         let labels = if theme.motion {
             labels
                 .transition(Transition::opacity())
-                .transition_motion(Curve::tween(0.14, Easing::ENTER), Curve::linear(0.045))
-                .enter_delay(0.06)
+                .transition_motion(
+                    Curve::tween(0.13, Easing::EASE_OUT),
+                    Curve::tween(0.04, Easing::EASE_OUT),
+                )
         } else {
             labels.transition(Transition::none()).mount_whole()
         };
@@ -1797,32 +1916,15 @@ fn capsule(s: &Player, theme: Theme, dock_width: f32) -> MiniCapsule {
         .radius(height / 2.)
         .clip_rounded(height / 2.);
     pill = if theme.motion {
-        pill.transition(Transition::scale(0.90).combined(Transition::opacity()))
-            .transition_motion(Curve::Spring(Spring::new(0.28, 0.18)), Curve::linear(0.05))
-            .enter_delay(0.05)
+        pill.transition(Transition::scale(0.95).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.14, Easing::EASE_OUT),
+                Curve::tween(0.045, Easing::EASE_OUT),
+            )
+            .enter_delay(0.03)
     } else {
         pill.transition(Transition::none()).mount_whole()
     };
-    if show_ring {
-        let progress = if s.media.phase == ktp_core::Phase::Ended {
-            1.
-        } else {
-            (cur / s.media.duration).clamp(0., 1.) as f32
-        };
-        let mut ring = canvas(outline(width, accent).drawn(progress))
-            .key("mini-progress")
-            .absolute(0., 0.)
-            .size(width, PILL_HEIGHT);
-        ring = if theme.motion {
-            // The text can appear during contraction. The rim needs its final bounds.
-            ring.transition(Transition::opacity())
-                .transition_motion(Curve::linear(0.09), Curve::linear(0.04))
-                .enter_delay(0.16)
-        } else {
-            ring.transition(Transition::none())
-        };
-        pill = pill.child(ring);
-    }
     MiniCapsule {
         width,
         height,
@@ -1834,39 +1936,145 @@ fn capsule(s: &Player, theme: Theme, dock_width: f32) -> MiniCapsule {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GlassMode {
+    /// Apple HIG `Clear`: crystal water droplet over live 4K video (collapsed pill, PiP).
+    Clear,
+    /// Apple HIG control/toolbar glass: crisp bevel refraction (`dock`, `file_capsule`, `preview`).
+    Island,
+    /// Apple HIG `Regular` (dark chrome): deep frosted crystal for dense white-text cards
+    /// (`file-info`, `equalizer`, `flyout`, `update`).
+    Regular,
+    /// Apple HIG `Regular` (appearance-adaptive Light/Dark): follows `theme.light` for compact
+    /// elevated popovers (`dropdown` menus) whose typography switches between dark ink and white.
+    AdaptiveRegular,
+    /// Apple macOS 26 Tahoe `ModalSheet` Liquid Glass: luminous crystal-frosted floating modal
+    /// sheet (`settings-dialog`, Home search bar & drawers) with vivid bevel refraction, crisp
+    /// Schlick-Fresnel rim, and balanced Light/Dark translucency.
+    ModalSheet,
+    /// Void-and-Glass toolbar + restrained iOS 27 Siri AI fiber-optic rim waveguide (`AudioDock`).
+    AudioDock,
+    /// Floating desktop Music Island: Void-and-Glass + live behind-window Windows desktop
+    /// refraction (`desktop_backdrop`) + adaptive dimming + iOS 27 Siri AI rim waveguide.
+    DesktopNotch,
+    /// Transient active slider droplet lens: magnifying dome crystal over the seek rail.
+    LensDroplet,
+}
+
+pub(super) fn liquid_glass_layer(
+    w: f32,
+    h: f32,
+    radius: f32,
+    mode: GlassMode,
+    motion: Option<Curve>,
+    theme: Theme,
+    music_light: Option<MusicLight>,
+) -> El {
+    if !theme.glass {
+        return el().absolute(0., 0.).size(0., 0.);
+    }
+    let mut layer = liquid_glass_on(el(), radius, mode, theme, music_light)
+        .absolute(0., 0.)
+        .size(w, h)
+        .radius(if radius > 0. { radius } else { 999. });
+    if let Some(curve) = motion {
+        layer = layer.frame_motion(curve);
+    }
+    layer
+}
+
+/// Put the effect on the node that owns the fade. Rune emits this slot before
+/// that node's opacity layer. A child would sample the isolated layer instead.
+pub(super) fn liquid_glass_on(
+    surface: El,
+    radius: f32,
+    mode: GlassMode,
+    theme: Theme,
+    music_light: Option<MusicLight>,
+) -> El {
+    if !theme.glass {
+        return surface;
+    }
+    let (bands, drift) = music_light
+        .map(MusicLight::envelope)
+        .unwrap_or(([0.; 4], 0.));
+
+    if mode == GlassMode::AudioDock {
+        glass_compositor::publish_siri_glass(
+            palette::glow_rich(theme.accent),
+            palette::glow_rich(theme.secondary),
+            bands,
+            drift,
+        );
+    } else if mode == GlassMode::DesktopNotch {
+        glass_compositor::publish_desktop_siri_glass(
+            palette::glow_rich(theme.accent),
+            palette::glow_rich(theme.secondary),
+            bands,
+            drift,
+        );
+    }
+
+    let variant_id = match mode {
+        GlassMode::Clear => 0.0,
+        GlassMode::Island => 1.0,
+        GlassMode::Regular | GlassMode::AdaptiveRegular => 2.0,
+        GlassMode::AudioDock => 3.0,
+        GlassMode::DesktopNotch => 4.0,
+        GlassMode::LensDroplet => 5.0,
+        GlassMode::ModalSheet => 6.0,
+    };
+    // Put the attack in the effect payload so Rune sees a paint change even
+    // while the lyrics, clock and island bounds are all unchanged.
+    let music = music_light.map_or(0., |light| 1. + light.pulse);
+    let light_bit = u32::from(
+        matches!(mode, GlassMode::AdaptiveRegular | GlassMode::ModalSheet) && theme.light,
+    );
+    let contrast_bit = u32::from(theme.high_contrast) << 1;
+    let appearance_flags = (light_bit | contrast_bit) as f32;
+
+    // `DesktopNotch` refracts live desktop pixels uploaded by `desktop_backdrop` instead of
+    // Rune's in-overlay backdrop, so skip copying the empty overlay render target every frame.
+    surface
+        .effect(glass_compositor::LIQUID_GLASS_MARK)
+        .effect_backdrop(mode != GlassMode::DesktopNotch)
+        .effect_applies_opacity(true)
+        .effect_data([variant_id, radius, music, appearance_flags])
+        .effect_fallback(Color::srgb(0x12151f).alpha(0.76))
+}
+
 pub(super) fn glass(theme: Theme) -> El {
     glass_surface(el(), theme)
 }
 
 pub(super) fn glass_surface(base: El, theme: Theme) -> El {
-    let base = base.shadow(9., 26., Color::BLACK.alpha(0.32));
+    let base = base.shadow(10., 28., Color::BLACK.alpha(0.38));
     if !theme.glass {
         return base
             .fill(Color::srgb(0x191b21))
             .border(1., white().alpha(0.18));
     }
-    // Opposed highlights read as a curved edge over both bright and dark footage.
-    base.backdrop_blur(rune::BackdropBlur::new(23.).saturate(1.38))
-        .linear_gradient(
-            172.,
-            [
-                (0., Color::srgb(0x343740).alpha(0.70)),
-                (0.41, Color::srgb(0x171b23).alpha(0.69)),
-                (0.90, Color::srgb(0x0c1018).alpha(0.78)),
-                (1., Color::srgb(0x202732).alpha(0.74)),
-            ],
-        )
-        .border_linear_gradient(
-            1.25,
-            126.,
-            [
-                (0., white().alpha(0.68)),
-                (0.18, white().alpha(0.30)),
-                (0.44, white().alpha(0.105)),
-                (0.71, theme.accent.mix(white(), 0.68).alpha(0.15)),
-                (1., white().alpha(0.51)),
-            ],
-        )
+    // `glisse_glass.wgsl` paints the entire optical surface AND the exact measured
+    // iOS 26.1 `.glassEffect()` 1.24pt asymmetric specular rim + 0.5pt hairline;
+    // do not stack an extra CSS-style border on top (Glisse styling.md rule #1).
+    base
+}
+
+/// Floating desktop Music Island shell: rendered 100% atomically in `wgpu` by
+/// `glisse_glass.wgsl` over live behind-window desktop pixels (zero WinRT `SpriteVisual`
+/// async commit lag / double-outline ghosting).
+pub(super) fn desktop_glass(theme: Theme, expanded: bool) -> El {
+    let base = el().shadow(
+        if expanded { 14. } else { 9. },
+        if expanded { 34. } else { 24. },
+        Color::BLACK.alpha(if expanded { 0.42 } else { 0.34 }),
+    );
+    if !theme.glass {
+        return base
+            .fill(Color::srgb(0x14171e))
+            .border(1., white().alpha(0.18));
+    }
+    base
 }
 
 fn info_tile(
@@ -1885,10 +2093,10 @@ fn info_tile(
         .px(12.)
         .justify_center()
         .gap(2.)
-        .radius(11.)
+        .radius(10.)
         .continuous_corners()
-        .fill(white().alpha(0.06))
-        .border(1., white().alpha(0.09))
+        .fill(white().alpha(0.055))
+        .border(1., white().alpha(0.085))
         .child(
             row()
                 .w_full()
@@ -1997,89 +2205,37 @@ fn info_window(s: &Player, theme: Theme, dock_width: f32, box_w: f32, box_h: f32
     let header_h = 46.;
     let badge = live_badge(s, theme, dock_width);
     let title_max = if badge.is_some() {
-        (inner_w - 138.).max(72.)
+        (inner_w - 104.).max(72.)
     } else {
-        (inner_w - 72.).max(96.)
+        (inner_w - 40.).max(96.)
     };
     let mut actions = row().gap(4.).center_y();
     if let Some(chip) = badge {
         actions = actions.child(chip).child(el().w(4.));
     }
-    let mut action_btns = el()
-        .size(64., 30.)
-        .on_hover_change(|s: &mut Player, over, tx| {
-            if !over {
-                s.hover.leave_group(HoverGroup::InfoActions, tx);
-            }
-        });
-    if let Some(idx) = s.hover.index(HoverGroup::InfoActions) {
-        let idx = idx.min(1);
-        action_btns = action_btns.child(sliding_plate(
-            "info-actions-hover",
-            [idx as f32 * 34., 0., 30., 30.],
-            9.,
-            white().alpha(0.115),
-            theme,
-        ));
-    }
-    action_btns = action_btns.child(
-        row()
-            .key("info-actions-row")
-            .size(64., 30.)
-            .gap(4.)
-            .center_y()
-            .child(
-                button(
-                    "open",
-                    "打开视频或音频  Ctrl+O",
-                    icon(&FOLDER, 16.).color(theme.accent),
-                    |s, tx| s.browse(false, tx),
-                )
-                .size(30., 30.)
-                .radius(9.)
-                .hover(Color::TRANSPARENT)
-                .on_hover_change(|s: &mut Player, over, tx| {
-                    if over {
-                        s.hover.enter(HoverGroup::InfoActions, 0, tx);
-                    }
-                }),
-            )
-            .child(
-                button(
-                    "file-info",
-                    "收起播放信息  Esc",
-                    icon(&CLOSE, 13.).color(white().alpha(0.82)),
-                    |s, tx| {
-                        s.show(Panel::Info);
-                        tx.animated();
-                    },
-                )
-                .size(30., 30.)
-                .radius(9.)
-                .hover(Color::TRANSPARENT)
-                .on_hover_change(|s: &mut Player, over, tx| {
-                    if over {
-                        s.hover.enter(HoverGroup::InfoActions, 1, tx);
-                    }
-                }),
-            ),
-    );
-    actions = actions.child(action_btns);
+    let close_btn = button(
+        "file-info",
+        "收起播放信息  Esc",
+        icon(&CLOSE, 13.).color(white().alpha(0.82)),
+        |s, tx| {
+            s.show(Panel::Info);
+            tx.animated();
+        },
+    )
+    .size(30., 30.)
+    .radius(9.)
+    .hover(white().alpha(0.115))
+    .press(white().alpha(0.18));
+    actions = actions.child(close_btn);
     let header = row()
         .size(inner_w, header_h)
         .center_y()
         .justify_between()
         .child(
-            row()
-                .gap(9.)
-                .center_y()
-                .child(el().size(9., 9.).radius(4.5).fill(theme.accent))
-                .child(
-                    styled_text(&file_name, theme.compact_scale().ty_heading())
-                        .max_w(title_max)
-                        .truncate_middle()
-                        .help(file_name.clone()),
-                ),
+            styled_text(&file_name, theme.compact_scale().ty_heading())
+                .max_w(title_max)
+                .truncate_middle()
+                .help(file_name.clone()),
         )
         .child(actions);
     let mut content = col().w(inner_w).pt(10.).pb(12.);
@@ -2198,14 +2354,58 @@ fn info_window(s: &Player, theme: Theme, dock_width: f32, box_w: f32, box_h: f32
             col()
                 .size(inner_w, body_h)
                 .scroll(ScrollSpec::default())
+                .scroll_edge_fade(14.)
                 .child(content),
         )
 }
 
+fn island_morph_spring(
+    audio: bool, expanded: bool, live: bool, stretching: bool, elastic_snap: bool,
+) -> Spring {
+    if stretching {
+        return Spring::new(0.14, 0.);
+    }
+    if audio {
+        return if expanded {
+            music_island::EXPAND
+        } else if elastic_snap || live {
+            music_island::REBOUND
+        } else {
+            music_island::COLLAPSE
+        };
+    }
+    if elastic_snap {
+        Spring::new(0.36, 0.22)
+    } else if live {
+        Spring::new(0.28, 0.12)
+    } else if expanded {
+        Spring::new(0.32, 0.10)
+    } else {
+        Spring::new(0.28, 0.06)
+    }
+}
+
+// Keep the glass on the window backdrop from the first presentation.
+// Fading an ancestor would isolate all its effect slots on a transparent layer.
+pub(super) fn island_entrance(surface: El, scale: f32, offset: f32, theme: Theme) -> El {
+    if !theme.motion {
+        return surface.transition(Transition::none()).mount_whole();
+    }
+    // Rune's Transition::scale also sets opacity to zero. Set scale on the
+    // offset effect directly so the parent stays opaque throughout insertion.
+    let mut motion = Transition::offset(0., offset);
+    motion.insertion.scale = scale;
+    motion.removal.scale = scale;
+    surface
+        .transition(motion)
+        .transition_motion(Curve::Spring(music_island::EXPAND), Curve::ease_in_out(0.12))
+}
+
 pub(super) fn file_capsule(s: &Player, theme: Theme, w: f32, x: f32, y: f32, full: bool) -> El {
-    const PAD: f32 = 16.;
-    const ARROW_W: f32 = 40.;
-    const DIVIDER: f32 = 1.;
+    const PAD_L: f32 = 16.;
+    const PAD_R: f32 = 13.;
+    const ICON_GAP: f32 = 10.;
+    const CHEVRON_SZ: f32 = 17.;
     let details = s.panel == Some(Panel::Info);
     let audio = s.is_audio_media();
     let ct = theme.compact_scale();
@@ -2232,8 +2432,8 @@ pub(super) fn file_capsule(s: &Player, theme: Theme, w: f32, x: f32, y: f32, ful
         let tw = rune::text::advance(&name, style).ceil() + 1.;
         (name, tw, None)
     };
-    let name_w = (natural_text_w + 2. * PAD + 2.).min(max_pill - DIVIDER - ARROW_W);
-    let pill_w = name_w + DIVIDER + ARROW_W;
+    let chrome_w = PAD_L + ICON_GAP + CHEVRON_SZ + PAD_R;
+    let pill_w = (natural_text_w + chrome_w + 2.).min(max_pill).max(96.);
 
     let bottom = y - 8.;
     let top_limit = if full { 16. } else { 58. };
@@ -2262,26 +2462,39 @@ pub(super) fn file_capsule(s: &Player, theme: Theme, w: f32, x: f32, y: f32, ful
     } else {
         (pill_w, PILL_HEIGHT, 0., 0.)
     };
+    let drop_intent = s.island.audio_drop_intent.filter(|_| audio && !details);
+    let (box_w, box_h) = if drop_intent.is_some() {
+        ((box_w + 12.).max(224.).min(w), box_h + 6.)
+    } else {
+        (box_w, box_h)
+    };
     let box_x = (w - box_w) / 2. + dx;
     let box_y = canvas_h - box_h - dy;
 
-    let radius = if details { 21. } else { box_h / 2. };
+    // Constant 22pt radius across both collapsed 36pt pill (`min(22, 18) == 18pt` exact
+    // semicircle!) and expanded info card (`22pt`), matching concentric 10pt inner tiles.
+    let radius = 22.;
 
-    let content = if details {
+    let content = if let Some(intent) = drop_intent {
+        music_island::drop_hint(intent, box_w, box_h, theme)
+    } else if details {
         let panel = info_window(s, theme, w, box_w, box_h).absolute(0., 0.);
         if theme.motion {
             panel
-                .transition(Transition::scale(1.035).combined(Transition::opacity()))
-                .transition_motion(Curve::Spring(Spring::new(0.40, 0.0)), Curve::linear(0.055))
-                .enter_delay(0.045)
+                .transition(Transition::scale(0.97).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::tween(0.15, Easing::EASE_OUT),
+                    Curve::tween(0.045, Easing::EASE_OUT),
+                )
+                .enter_delay(0.025)
         } else {
             panel.transition(Transition::none()).mount_whole()
         }
     } else if let Some(act) = live {
         act.content
     } else {
-        let avail = (name_w - 2. * PAD).max(24.);
-        let label_content = if let Some((title, artist_txt, _tw, aw)) = audio_parts {
+        let avail = (pill_w - chrome_w).max(24.);
+        let label_content = if let Some((title, artist_txt, tw, aw)) = audio_parts {
             if let Some(a_txt) = artist_txt {
                 if natural_text_w <= avail + 1. {
                     row()
@@ -2296,27 +2509,23 @@ pub(super) fn file_capsule(s: &Player, theme: Theme, w: f32, x: f32, y: f32, ful
                         )
                 } else {
                     let inner = (avail - 6.).max(24.);
-                    let a_w = aw.min(inner * 0.42).max(24.);
-                    let t_w = (inner - a_w).max(24.);
+                    let (t_w, a_w) = split_title_artist_width(tw, aw, inner, 24.);
+                    let mut title_el = text(title).key("file-label").font(style).color(white());
+                    if tw > t_w + 0.5 {
+                        title_el = title_el.max_w(t_w).truncate_fade();
+                    }
+                    let mut artist_el = text(a_txt)
+                        .key("file-artist")
+                        .font(artist_style)
+                        .color(white().alpha(0.64));
+                    if aw > a_w + 0.5 {
+                        artist_el = artist_el.max_w(a_w).truncate_fade();
+                    }
                     row()
                         .gap(6.)
                         .center_y()
-                        .child(
-                            text(title)
-                                .key("file-label")
-                                .font(style)
-                                .color(white())
-                                .max_w(t_w)
-                                .truncate_fade(),
-                        )
-                        .child(
-                            text(a_txt)
-                                .key("file-artist")
-                                .font(artist_style)
-                                .color(white().alpha(0.64))
-                                .max_w(a_w)
-                                .truncate_fade(),
-                        )
+                        .child(title_el)
+                        .child(artist_el)
                 }
             } else {
                 text(title)
@@ -2334,84 +2543,116 @@ pub(super) fn file_capsule(s: &Player, theme: Theme, w: f32, x: f32, y: f32, ful
                 .max_w(avail)
                 .truncate_middle()
         };
-        let filename = button(
-            "filename",
-            &format!("{label_tip} · 返回最近播放"),
-            label_content,
-            Player::show_playlist,
-        )
-        .size(name_w, PILL_HEIGHT)
-        .radius(6.)
-        .focus_ring(2., -2., theme.accent);
-        let arrow = button(
+        let unified = button(
             "file-info",
-            "查看播放信息  I",
-            icon(&CHEVRON_UP, 19.).color(white()),
+            &format!("{label_tip} · 查看播放信息  I"),
+            row()
+                .size(pill_w, PILL_HEIGHT)
+                .pl(PAD_L)
+                .pr(PAD_R)
+                .gap(ICON_GAP)
+                .center_y()
+                .justify_between()
+                .child(label_content)
+                .child(icon(&CHEVRON_UP, CHEVRON_SZ).color(white().alpha(0.86))),
             |s, tx| {
                 s.show(Panel::Info);
                 tx.animated();
             },
         )
-        .size(ARROW_W, PILL_HEIGHT)
-        .radius(6.)
+        .size(pill_w, PILL_HEIGHT)
+        .radius(PILL_HEIGHT * 0.5)
+        .hover(white().alpha(0.08))
+        .press(white().alpha(0.14))
         .focus_ring(2., -2., theme.accent);
-        let bar = row()
-            .key("file-actions")
-            .size(pill_w, PILL_HEIGHT)
-            .center_y()
-            .child(filename)
-            .child(el().size(DIVIDER, 14.).fill(white().alpha(0.22)))
-            .child(arrow);
         if theme.motion {
-            bar.transition(Transition::opacity())
-                .transition_motion(Curve::tween(0.14, Easing::ENTER), Curve::linear(0.05))
-                .enter_delay(0.13)
+            unified
+                .transition(Transition::opacity())
+                .transition_motion(
+                    Curve::tween(0.14, Easing::EASE_OUT),
+                    Curve::tween(0.04, Easing::EASE_OUT),
+                )
+                .enter_delay(0.03)
         } else {
-            bar.transition(Transition::none()).mount_whole()
+            unified.transition(Transition::none()).mount_whole()
         }
     };
 
-    // Morph the capsule surface with expressive Dynamic Island spring physics:
-    // taut tracking during rubber-band pull, elastic snap-back on release, and
-    // lively organic bloom into the floating info window.
-    let morph_spring = if stretching {
-        Spring::new(0.14, 0.0)
-    } else if elastic_snap {
-        Spring::new(0.40, 0.30)
-    } else if showing_live {
-        Spring::new(0.32, 0.16)
-    } else if details {
-        Spring::new(0.42, 0.22)
+    let morph_spring = if drop_intent.is_some() {
+        music_island::REBOUND
     } else {
-        Spring::new(0.38, 0.22)
+        island_morph_spring(audio, details, showing_live, stretching, elastic_snap)
+    };
+    let morph_motion = theme.motion.then_some(Curve::Spring(morph_spring));
+    let mut clipped_content = el()
+        .key("file-content-clip")
+        .absolute(0., 0.)
+        .size(box_w, box_h)
+        .center()
+        .radius(radius)
+        .clip_rounded(radius)
+        .child(content);
+    if let Some(curve) = morph_motion {
+        clipped_content = clipped_content.frame_motion(curve);
+    }
+    let file_glass_mode = if details {
+        GlassMode::Regular
+    } else {
+        GlassMode::Island
     };
     let mut surface = glass(theme)
         .key("file-capsule")
         .size(box_w, box_h)
         .absolute(box_x, box_y)
         .center()
-        .continuous_corners()
         .radius(radius)
-        .clip_rounded(radius)
         .shadow(
             if details { 14. } else { 8. },
             if details { 38. } else { 24. },
-            Color::BLACK.alpha(if details { 0.40 } else { 0.32 }),
+            Color::BLACK.alpha(if details { 0.42 } else { 0.32 }),
         )
-        .frame_motion(Curve::Spring(morph_spring))
-        .child(content);
+        .child(
+            liquid_glass_layer(
+                box_w,
+                box_h,
+                radius,
+                file_glass_mode,
+                morph_motion,
+                theme,
+                None,
+            )
+            .key("file-liquid-glass"),
+        )
+        .child(clipped_content);
+    if let Some(curve) = morph_motion {
+        surface = surface.frame_motion(curve);
+    }
+    if !details && theme.motion {
+        surface = surface.press_scale(0.975).press_motion(
+            Curve::tween(0.075, Easing::EASE_OUT),
+            Curve::Spring(if audio { music_island::REBOUND } else { Spring::new(0.30, 0.18) }),
+        );
+    }
     if showing_live {
         surface = surface.border(1.5, theme.accent.alpha(if stretching { 0.72 } else { 0.54 }));
     }
     if details {
         surface = surface.on_press(|_: &mut Player| {});
+    } else if audio {
+        surface = music_island::player_drop_target(surface);
     }
 
-    let capsule = el()
+    let mut capsule = el()
         .key("file-row")
         .size(w, canvas_h)
         .absolute(x, bottom - canvas_h)
         .child(surface);
+    if theme.motion {
+        capsule = capsule.frame_motion(Curve::Spring(Spring::new(0.38, 0.06)));
+    }
+    if audio {
+        return island_entrance(capsule, 0.92, 8., theme);
+    }
     capsule
         .transition(
             Transition::scale(0.92)
@@ -2422,9 +2663,14 @@ pub(super) fn file_capsule(s: &Player, theme: Theme, w: f32, x: f32, y: f32, ful
             Curve::Spring(Spring::new(0.36, 0.20)).delay(delay(theme, 0.04)),
             Curve::linear(0.075),
         )
+        .transition_opacity_motion(
+            Curve::tween(0.16, Easing::ENTER).delay(delay(theme, 0.04)),
+            Curve::linear(0.075),
+        )
 }
 
 pub(super) fn dock(s: &Player, width: f32, x: f32, y: f32, full: bool, theme: Theme) -> El {
+    let audio_mode = s.is_audio_media();
     let expanded = s.island.expanded;
     let live = !expanded && has_live_activity(s);
     let (sw, sh, dx, dy, stretching, elastic_snap, body) = if expanded {
@@ -2455,61 +2701,72 @@ pub(super) fn dock(s: &Player, width: f32, x: f32, y: f32, full: bool, theme: Th
     } else {
         controls_mid(width) - PILL_HEIGHT / 2. + dy
     };
-    let island_spring = if stretching {
-        Spring::new(0.14, 0.0)
-    } else if elastic_snap {
-        Spring::new(0.40, 0.30)
-    } else if live {
-        Spring::new(0.32, 0.16)
-    } else if expanded {
-        Spring::new(0.42, 0.22)
-    } else {
-        Spring::new(0.38, 0.20)
-    };
-    let glass = glass(theme)
+    let island_spring = island_morph_spring(audio_mode, expanded, live, stretching, elastic_snap);
+    let dock_motion = theme.motion.then_some(Curve::Spring(island_spring));
+    let mut glass = glass(theme)
         .key("island-surface")
         .size(sw, sh)
         .absolute(sx, sy)
-        .frame_motion(Curve::Spring(island_spring))
         .on_background_press(|s: &mut Player, tx: &mut Tx| {
             s.panel = None;
             s.reveal(tx);
             s.expand(tx);
         });
-    let radius = if expanded {
-        if width < COMPACT { 23. } else { 28. }
-    } else {
-        sh / 2.
-    };
+    if let Some(curve) = dock_motion {
+        glass = glass.frame_motion(curve);
+    }
+    // Constant target corner radius (`23pt` compact / `26pt` full): at collapsed `40pt` height,
+    // `min(26, 20) == 20pt` (exact semicircle pill!), and during expand/collapse `min(r, h * 0.5)`
+    // transitions seamlessly without frame-1 radius or corner-shape discontinuities.
+    let radius = if width < COMPACT { 23. } else { 26. };
     let mut glass = glass.radius(radius);
-    if expanded {
-        glass = glass.continuous_corners();
-    } else if live {
+    if !expanded && live {
         glass = glass.border(1.5, theme.accent.alpha(if stretching { 0.72 } else { 0.54 }));
     }
-    if s.is_audio_media() && !live {
-        glass = glass.child(
-            el().key("music-dock-light")
-                .absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .clip_rounded(radius)
-                .child(s.music_light.rim(theme)),
-        );
-    }
+    let dock_mode = if audio_mode && !live {
+        GlassMode::AudioDock
+    } else if !expanded && !audio_mode {
+        GlassMode::Clear
+    } else {
+        GlassMode::Island
+    };
+    let dock_optics = liquid_glass_layer(
+        sw,
+        sh,
+        radius,
+        dock_mode,
+        dock_motion,
+        theme,
+        (audio_mode && !live).then_some(s.music_light),
+    );
+    glass = glass.child(if audio_mode {
+        dock_optics.key("music-dock-light")
+    } else {
+        dock_optics.key("island-liquid-glass")
+    });
     let placed_body = if expanded {
         body.absolute(sx, sy)
     } else {
-        body.absolute(sx, sy)
-            .frame_motion(Curve::Spring(island_spring))
+        let b = body.absolute(sx, sy);
+        if theme.motion {
+            b.frame_motion(Curve::Spring(island_spring))
+        } else {
+            b
+        }
     };
-    let surface = el()
+    let mut surface = el()
         .key("dock")
         .size(width, height(width))
         .absolute(x, y)
         .child(glass)
         .child(placed_body);
+    if theme.motion {
+        surface = surface.frame_motion(Curve::Spring(Spring::new(0.38, 0.06)));
+    }
 
+    if audio_mode {
+        return island_entrance(surface, 0.95, 14., theme);
+    }
     // The subtitle move is visible on the next video frame. Give it a head
     // start before an opaque control surface can cover the bottom line.
     let dock = surface
@@ -2519,39 +2776,16 @@ pub(super) fn dock(s: &Player, width: f32, x: f32, y: f32, full: bool, theme: Th
                 .combined(Transition::opacity()),
         )
         .transition_motion(
-            Curve::Spring(Spring::new(0.38, 0.18)),
+            Curve::Spring(Spring::new(0.38, 0.16)),
             Curve::tween_proportional(crate::FADE_OUT, Easing::EASE_IN_OUT),
+        )
+        .transition_opacity_motion(
+            Curve::tween(0.16, Easing::ENTER),
+            Curve::ease_in_out(crate::FADE_OUT),
         );
     if s.media.sid.is_some() {
         dock.enter_delay(delay(theme, 0.045))
-            .transition_opacity_motion(
-                Curve::ease_in_out(0.18),
-                Curve::ease_in_out(crate::FADE_OUT),
-            )
     } else {
         dock
-    }
-}
-
-#[test]
-fn progress_follows_the_perimeter_on_short_and_long_titles() {
-    use rune::shape::Op;
-    for w in [152., PILL_MAX_WIDTH] {
-        let ring = outline(w, white());
-        assert!(ring.drawn(0.).is_empty());
-        assert_eq!(ring.drawn(1.), ring);
-        for (fraction, x, y) in [
-            (0.25, w - 1., PILL_HEIGHT / 2.),
-            (0.50, w / 2., PILL_HEIGHT - 1.),
-            (0.75, 1., PILL_HEIGHT / 2.),
-        ] {
-            let part = ring.drawn(fraction);
-            let [Op::Stroke { points, .. }] = part.ops.as_slice() else {
-                panic!("expected a single continuous stroke");
-            };
-            assert_eq!(points[0], [w / 2., 1.]);
-            let [end_x, end_y] = *points.last().unwrap();
-            assert!((end_x - x).hypot(end_y - y) < 0.1);
-        }
     }
 }
